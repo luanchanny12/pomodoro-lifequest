@@ -675,6 +675,7 @@ export default function PomodoroApp() {
     queryFn: () => focusService.getGoals(),
     enabled: !!currentUser,
     initialData: () => focusService.getCachedGoals(),
+    initialDataUpdatedAt: 0,
     refetchOnMount: 'always',
   })
   const sessionsQuery = useQuery({
@@ -682,6 +683,7 @@ export default function PomodoroApp() {
     queryFn: () => focusService.getSessions({ limit: 50 }),
     enabled: !!currentUser,
     initialData: () => focusService.getCachedSessions(),
+    initialDataUpdatedAt: 0,
     refetchOnMount: 'always',
   })
   const statsQuery = useQuery<FocusStats | null>({
@@ -689,6 +691,7 @@ export default function PomodoroApp() {
     queryFn: () => focusService.getStats(),
     enabled: !!currentUser,
     initialData: () => focusService.getCachedStats(),
+    initialDataUpdatedAt: 0,
     refetchOnMount: 'always',
   })
   const rewardsQuery = useQuery({
@@ -767,16 +770,22 @@ export default function PomodoroApp() {
     }).catch(() => {})
   }, [])
 
-  const focusUserId = currentUser?.id
+  const focusUserIdRef = useRef<number | undefined>(currentUser?.id)
+  focusUserIdRef.current = currentUser?.id
+
   const loadData = useCallback(async () => {
-    if (focusUserId === undefined) return
-    await queryClient.invalidateQueries({ queryKey: ['focus', focusUserId] })
+    const uid = focusUserIdRef.current
+    if (uid !== undefined) {
+      await queryClient.invalidateQueries({ queryKey: ['focus', uid] })
+    } else {
+      await queryClient.invalidateQueries({ queryKey: ['focus'] })
+    }
 
     // Kích hoạt ngầm kiểm tra rollover tự động và nạp sẵn cache ma trận cho hôm nay
     focusService.getMatrixTasks().catch(() => {})
 
     refreshProfile()
-  }, [focusUserId, refreshProfile])
+  }, [refreshProfile])
 
   // Tự động chọn mục tiêu theo dữ liệu mới nhất (giữ lựa chọn hiện tại nếu còn hợp lệ)
   const goalsData = goalsQuery.data
@@ -797,6 +806,7 @@ export default function PomodoroApp() {
   useEffect(() => {
     if (!currentUser) return
     focusService.syncPendingSessions().catch(() => {})
+    queryClient.invalidateQueries({ queryKey: ['focus', currentUser.id] })
     // Nạp sẵn cache ma trận (rollover) + làm mới profile sau khi đăng nhập
     focusService.getMatrixTasks().catch(() => {})
     refreshProfile()

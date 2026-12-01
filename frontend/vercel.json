@@ -9,7 +9,7 @@
       "destination": "https://pomodoro-lifequest.onrender.com/api/$1"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!_vercel/).*)",
       "destination": "/index.html"
     }
   ],

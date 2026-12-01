@@ -368,8 +368,10 @@ def get_constellation_achievements(
         ai_interp = c.ai_interpretation
         narration = c.narration_script
         if is_unlocked and titles_str:
-            ai_interp = f"{ai_interp} Các vì tinh tú được tôi luyện qua việc chinh phục thành công: {titles_str}."
-            narration = f"{narration} Thành tích này được ghi dấu bằng việc bạn đã hoàn thành xuất sắc các mục tiêu: {titles_str}!"
+            if "Các vì tinh tú được tôi luyện" not in (ai_interp or ""):
+                ai_interp = f"{ai_interp} Các vì tinh tú được tôi luyện qua việc chinh phục thành công: {titles_str}."
+            if "Thành tích này được ghi dấu" not in (narration or ""):
+                narration = f"{narration} Thành tích này được ghi dấu bằng việc bạn đã hoàn thành xuất sắc các mục tiêu: {titles_str}!"
 
         unlocked_timestamp = persisted_unlock_map[c.id].unlocked_at if is_persisted else None
 
