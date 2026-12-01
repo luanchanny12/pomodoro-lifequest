@@ -1,5 +1,6 @@
 import datetime
 from typing import Optional, Tuple, Set
+from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -97,22 +98,24 @@ def calculate_real_user_streak(
                 .date()
             )
 
-    # 4. DailyLog & Legacy Task (hệ thống nhật ký)
-    try:
-        daily_logs = db.query(DailyLog).all()
-        for dl in daily_logs:
-            if dl.date:
-                active_dates.add(dl.date)
-    except Exception:
-        pass
-
-    try:
-        legacy_tasks = db.query(Task).filter(Task.status == "hoàn thành").all()
-        for lt in legacy_tasks:
-            if lt.date:
-                active_dates.add(lt.date)
-    except Exception:
-        pass
+    # 4. DailyLog & Legacy Task (dùng savepoint & kiểm tra bảng tồn tại để tránh InFailedSqlTransaction trên PostgreSQL)
+    bind = db.get_bind()
+    inspector = inspect(bind) if bind is not None else None
+    for model, table_name, filter_clause in (
+        (DailyLog, "daily_logs", None),
+        (Task, "tasks", Task.status == "hoàn thành"),
+    ):
+        try:
+            if inspector is None or inspector.has_table(table_name):
+                with db.begin_nested():
+                    query = db.query(model)
+                    if filter_clause is not None:
+                        query = query.filter(filter_clause)
+                    for row in query.all():
+                        if row.date:
+                            active_dates.add(row.date)
+        except Exception:
+            pass
 
     if not active_dates:
         return 0, None

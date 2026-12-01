@@ -754,9 +754,10 @@ def get_user_activity_detail(
 
     # Chòm sao đã thắp sáng
     try:
-        from app.models import UserConstellationUnlock
-        unlocked_rows = db.query(UserConstellationUnlock).filter(UserConstellationUnlock.user_id == user_id).all()
-        unlocked_constellations = [u.constellation_id for u in unlocked_rows]
+        with db.begin_nested():
+            from app.models import UserConstellationUnlock
+            unlocked_rows = db.query(UserConstellationUnlock).filter(UserConstellationUnlock.user_id == user_id).all()
+            unlocked_constellations = [u.constellation_id for u in unlocked_rows]
     except Exception:
         unlocked_constellations = []
 

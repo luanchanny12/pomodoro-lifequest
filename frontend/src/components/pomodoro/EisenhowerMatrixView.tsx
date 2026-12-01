@@ -130,7 +130,7 @@ const EisenhowerMatrixViewComponent: React.FC<EisenhowerMatrixViewProps> = ({
         toast.success(`Đã hoàn thành: ${updated.title}! 👏`)
       }
     } catch (err: any) {
-      const msg = err?.response?.data?.detail || 'Lỗi khi cập nhật trạng thái'
+      const msg = err?.response?.data?.detail || err?.message || 'Lỗi khi cập nhật trạng thái'
       toast.error(msg)
     } finally {
       setActionLoadingId(null)
