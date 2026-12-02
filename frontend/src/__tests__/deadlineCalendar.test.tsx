@@ -6,6 +6,7 @@ import { DeadlineCalendarModal } from '../components/pomodoro/DeadlineCalendarMo
 import { DeadlineHomeSection } from '../components/pomodoro/DeadlineHomeSection'
 import { focusService } from '../services/focusService'
 import { notificationService } from '../services/notificationService'
+import { buildDeadlinesPayload } from '../utils/deadlineUtils'
 
 vi.mock('../services/focusService', () => ({
   focusService: {
@@ -306,5 +307,43 @@ describe('DeadlineHomeSection', () => {
     await waitFor(() => {
       expect(notificationService.sendDeadlineReminder).toHaveBeenCalledTimes(1)
     })
+  })
+})
+
+describe('buildDeadlinesPayload Q1 deduplication', () => {
+  it('excludes tasks completed on a later/same date and collapses rolled-over duplicates', () => {
+    const now = new Date('2026-12-02T10:00:00')
+    const baseTask = {
+      description: '',
+      quadrant: 1 as const,
+      goal_id: null,
+      goal_title: null,
+      goal_color: null,
+      reflection_note: null,
+      order_index: 0,
+      completed_at: null,
+      created_at: '2026-11-15T00:00:00Z',
+      updated_at: '2026-11-15T00:00:00Z',
+    }
+    const payload = buildDeadlinesPayload(
+      [],
+      [
+        // Completed later -> old copies excluded
+        { ...baseTask, id: 101, title: 'chép tmdt 9,10', date: '2026-11-15', is_completed: false },
+        { ...baseTask, id: 102, title: 'chép tmdt 9,10', date: '2026-11-19', is_completed: false },
+        { ...baseTask, id: 103, title: 'chép tmdt 9,10', date: '2026-11-19', is_completed: true },
+        // Rolled-over uncompleted -> only latest kept (2026-12-02)
+        { ...baseTask, id: 201, title: 'test tay web', date: '2026-11-30', is_completed: false },
+        { ...baseTask, id: 202, title: 'test tay web', date: '2026-12-01', is_completed: false },
+        { ...baseTask, id: 203, title: 'Test Tay Web', date: '2026-12-02', is_completed: false },
+      ],
+      now
+    )
+
+    expect(payload.items).toHaveLength(1)
+    expect(payload.items[0].id).toBe(203)
+    expect(payload.items[0].days_left).toBe(0)
+    expect(payload.summary.overdue).toBe(0)
+    expect(payload.summary.today).toBe(1)
   })
 })

@@ -109,6 +109,20 @@ export function buildDeadlinesPayload(
     })
   }
 
+  const latestCompleted = new Map<string, { date: string; id: number }>()
+  for (const t of matrixTasks) {
+    if (!t.is_completed || !t.date) continue
+    const norm = (t.title || '').trim().replace(/\s+/g, ' ').toLowerCase()
+    if (!norm) continue
+    const ymd = t.date.slice(0, 10)
+    const tid = Number(t.id) || 0
+    const prev = latestCompleted.get(norm)
+    if (!prev || ymd > prev.date || (ymd === prev.date && tid > prev.id)) {
+      latestCompleted.set(norm, { date: ymd, id: tid })
+    }
+  }
+
+  const latestActiveQ1 = new Map<string, DailyMatrixTask>()
   for (const t of matrixTasks) {
     if (t.is_completed || !t.date) continue
     const titleLower = (t.title || '').toLowerCase()
@@ -117,6 +131,31 @@ export function buildDeadlinesPayload(
 
     // CHỈ HIỂN THỊ Ô 1 (Làm ngay: Quan trọng & Khẩn cấp) theo yêu cầu người dùng
     if (t.quadrant !== 1) continue
+
+    const norm = (t.title || '').trim().replace(/\s+/g, ' ').toLowerCase()
+    if (!norm) continue
+    const ymd = t.date.slice(0, 10)
+    const tid = Number(t.id) || 0
+
+    const doneRef = latestCompleted.get(norm)
+    if (doneRef && (ymd < doneRef.date || (ymd === doneRef.date && tid <= doneRef.id))) {
+      continue
+    }
+
+    const prev = latestActiveQ1.get(norm)
+    if (!prev) {
+      latestActiveQ1.set(norm, t)
+    } else {
+      const prevYmd = (prev.date || '').slice(0, 10)
+      const prevTid = Number(prev.id) || 0
+      if (ymd > prevYmd || (ymd === prevYmd && tid > prevTid)) {
+        latestActiveQ1.set(norm, t)
+      }
+    }
+  }
+
+  for (const t of latestActiveQ1.values()) {
+    if (!t.date) continue
     const daysLeft = computeDaysLeft(t.date, now)
     if (daysLeft === null || daysLeft < -30 || daysLeft > 365) continue
 

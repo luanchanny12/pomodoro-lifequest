@@ -313,6 +313,81 @@ def _format_session_response(s: StudySessionLog) -> StudySessionLogResponse:
 
 
 
+def _normalize_task_title(title: Optional[str]) -> str:
+    return re.sub(r"\s+", " ", (title or "").strip().lower())
+
+
+def get_active_deduped_q1_tasks(
+    db: Session,
+    user_id: Optional[int],
+    min_date: Optional[datetime.date] = None,
+    max_date: Optional[datetime.date] = None,
+) -> List[DailyMatrixTask]:
+    """
+    Lấy danh sách công việc Ma trận Ô 1 (Quan trọng & Khẩn cấp) còn hiệu lực,
+    loại bỏ bản sao rollover cũ và công việc đã được hoàn thành ở ngày mới hơn.
+    """
+    user_filter = (
+        DailyMatrixTask.user_id == user_id
+        if user_id is not None
+        else DailyMatrixTask.user_id.is_(None)
+    )
+
+    completed_rows = (
+        db.query(DailyMatrixTask.title, DailyMatrixTask.date, DailyMatrixTask.id)
+        .filter(user_filter, DailyMatrixTask.is_completed == True)
+        .all()
+    )
+    latest_completed: Dict[str, tuple] = {}
+    for title, t_date, t_id in completed_rows:
+        norm = _normalize_task_title(title)
+        if not norm or not t_date:
+            continue
+        key_val = (t_date, t_id or 0)
+        if norm not in latest_completed or key_val > latest_completed[norm]:
+            latest_completed[norm] = key_val
+
+    q1_rows = (
+        db.query(DailyMatrixTask)
+        .filter(
+            user_filter,
+            DailyMatrixTask.is_completed == False,
+            DailyMatrixTask.quadrant == 1,
+        )
+        .all()
+    )
+
+    latest_active_by_title: Dict[str, DailyMatrixTask] = {}
+    for t in q1_rows:
+        if not t.date:
+            continue
+        title_lower = (t.title or "").lower()
+        if "học máy" in title_lower or "cse702035" in title_lower:
+            continue
+        norm = _normalize_task_title(t.title)
+        if not norm:
+            continue
+
+        done_ref = latest_completed.get(norm)
+        if done_ref and (t.date, t.id or 0) <= done_ref:
+            continue
+
+        prev = latest_active_by_title.get(norm)
+        if prev is None or (t.date, t.id or 0) > (prev.date, prev.id or 0):
+            latest_active_by_title[norm] = t
+
+    results: List[DailyMatrixTask] = []
+    for t in latest_active_by_title.values():
+        if min_date and t.date < min_date:
+            continue
+        if max_date and t.date > max_date:
+            continue
+        results.append(t)
+
+    results.sort(key=lambda t: (t.date, t.id or 0))
+    return results
+
+
 __all__ = [
     "DEFAULT_CELESTIALS",
     "_get_real_user",
@@ -325,4 +400,5 @@ __all__ = [
     "_update_user_streak",
     "_format_goal_response",
     "_format_session_response",
+    "get_active_deduped_q1_tasks",
 ]

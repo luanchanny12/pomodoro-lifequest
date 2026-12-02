@@ -14,6 +14,7 @@ from app.database import get_db
 from app.models import NotificationSetting, DailyMatrixTask, StudySessionLog, StudyGoal, SchoolClassSchedule, TetEarningPlan
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional, get_current_user
+from app.routers.focus.common import get_active_deduped_q1_tasks
 from app.schemas import (
     NotificationSettingsResponse,
     NotificationSettingsUpdate,
@@ -94,18 +95,12 @@ def _query_user_deadlines(db: Session, user_id: Optional[int], today_vn: date) -
 
     min_date = today_vn - datetime.timedelta(days=14)
     max_date = today_vn + datetime.timedelta(days=3)
-    # Lọc ĐÚNG Ô 1 (Làm ngay: Quan trọng & Khẩn cấp) theo yêu cầu người dùng
-    matrix_tasks = (
-        db.query(DailyMatrixTask)
-        .filter(
-            DailyMatrixTask.user_id == user_id,
-            DailyMatrixTask.is_completed == False,
-            DailyMatrixTask.quadrant == 1,
-            DailyMatrixTask.date >= min_date,
-            DailyMatrixTask.date <= max_date,
-        )
-        .order_by(DailyMatrixTask.date.asc())
-        .all()
+    # Lọc ĐÚNG Ô 1 (Làm ngay: Quan trọng & Khẩn cấp), đã khử trùng bản sao rollover & việc đã hoàn thành sau đó
+    matrix_tasks = get_active_deduped_q1_tasks(
+        db,
+        user_id,
+        min_date=min_date,
+        max_date=max_date,
     )
     for t in matrix_tasks:
         entries.append(_DeadlineEntry(title=t.title, target_date=t.date, source="matrix", notes=t.description))

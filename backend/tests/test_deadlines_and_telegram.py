@@ -303,3 +303,53 @@ def test_send_deadline_reminder_endpoint_and_settings(auth_headers, monkeypatch)
     get_res = client.get("/api/notifications/settings", headers=auth_headers)
     assert get_res.status_code == 200
     assert get_res.json()["telegram_deadline_reminder_enabled"] is False
+
+
+def test_q1_deadlines_and_telegram_dedup_and_exclude_completed_later(auth_headers):
+    from app.routers.notifications import _query_user_deadlines
+    from app.routers.focus.common import vn_today
+
+    today = vn_today()
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == "test_deadline_user").first()
+        assert user is not None
+
+        # 1. Rolled-over task completed on a later date (e.g. chép tmdt):
+        #    Old uncompleted copies from -5d, -3d, -1d AND a completed copy on -1d
+        db.add_all([
+            DailyMatrixTask(user_id=user.id, title="chép tmdt 9,10", date=today - datetime.timedelta(days=5), quadrant=1, is_completed=False),
+            DailyMatrixTask(user_id=user.id, title="chép tmdt 9,10", date=today - datetime.timedelta(days=3), quadrant=1, is_completed=False),
+            DailyMatrixTask(user_id=user.id, title="chép tmdt 9,10", date=today - datetime.timedelta(days=1), quadrant=1, is_completed=False),
+            DailyMatrixTask(user_id=user.id, title="chép tmdt 9,10", date=today - datetime.timedelta(days=1), quadrant=1, is_completed=True),
+        ])
+
+        # 2. Active rolled-over task across 3 days (none completed yet) -> collapses to 1 item today
+        db.add_all([
+            DailyMatrixTask(user_id=user.id, title="test tay web", date=today - datetime.timedelta(days=2), quadrant=1, is_completed=False),
+            DailyMatrixTask(user_id=user.id, title="test tay web", date=today - datetime.timedelta(days=1), quadrant=1, is_completed=False),
+            DailyMatrixTask(user_id=user.id, title="Test Tay Web ", date=today, quadrant=1, is_completed=False),
+        ])
+
+        # 3. Task completed earlier, then re-created today -> today's instance stays active
+        db.add_all([
+            DailyMatrixTask(user_id=user.id, title="hát luyện thanh", date=today - datetime.timedelta(days=2), quadrant=1, is_completed=True),
+            DailyMatrixTask(user_id=user.id, title="hát luyện thanh", date=today, quadrant=1, is_completed=False),
+        ])
+        db.commit()
+
+        dl_entries = _query_user_deadlines(db, user.id, today)
+        titles = [e.title for e in dl_entries]
+        assert not any("chép tmdt" in t.lower() for t in titles)
+        assert len([t for t in titles if "test tay web" in t.lower()]) == 1
+        assert any("hát luyện thanh" in t.lower() for t in titles)
+    finally:
+        db.close()
+
+    res = client.get("/api/focus/deadlines", headers=auth_headers)
+    assert res.status_code == 200
+    data = res.json()
+    task_items = [i for i in data["items"] if i["type"] == "task"]
+    assert not any("chép tmdt" in i["title"].lower() for i in task_items)
+    assert len([i for i in task_items if "test tay web" in i["title"].lower()]) == 1
+    assert data["summary"]["overdue"] == 0

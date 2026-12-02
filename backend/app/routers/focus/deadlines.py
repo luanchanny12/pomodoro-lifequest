@@ -7,10 +7,10 @@ from datetime import date, datetime, timedelta
 logger = logging.getLogger(__name__)
 
 from app.database import get_db
-from app.models import StudyGoal, DailyMatrixTask, SchoolClassSchedule, TetEarningPlan
+from app.models import StudyGoal, SchoolClassSchedule, TetEarningPlan
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional
-from app.routers.focus.common import _get_real_user, vn_today
+from app.routers.focus.common import _get_real_user, vn_today, get_active_deduped_q1_tasks
 
 router = APIRouter()
 
@@ -46,16 +46,14 @@ def get_deadlines(
         goals_query = goals_query.filter(StudyGoal.user_id.is_(None))
     goals = goals_query.all()
 
-    # 2. Query uncompleted Matrix Tasks with date (Ô 1 ONLY: Khẩn cấp & Quan trọng)
-    tasks_query = db.query(DailyMatrixTask).filter(
-        DailyMatrixTask.is_completed == False,
-        DailyMatrixTask.quadrant == 1,
+    today = vn_today()
+
+    # 2. Query active deduplicated Matrix Tasks with date (Ô 1 ONLY: Khẩn cấp & Quan trọng)
+    tasks = get_active_deduped_q1_tasks(
+        db,
+        user_id,
+        min_date=today - timedelta(days=30),
     )
-    if real_user:
-        tasks_query = tasks_query.filter(DailyMatrixTask.user_id == real_user.id)
-    else:
-        tasks_query = tasks_query.filter(DailyMatrixTask.user_id.is_(None))
-    tasks = tasks_query.all()
 
     # 3. Query School Class Schedules (Thời khóa biểu trường của người dùng)
     school_classes = []
@@ -81,7 +79,6 @@ def get_deadlines(
             TetEarningPlan.user_id == real_user.id
         ).first()
 
-    today = vn_today()
     deadlines = []
 
     # Process Goals
