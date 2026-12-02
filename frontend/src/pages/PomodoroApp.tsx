@@ -226,10 +226,12 @@ const GoalCardItem = React.memo(function GoalCardItem({
   goal,
   onRecordHours,
   onEditGoal,
+  onToggleComplete,
 }: {
   goal: StudyGoal
   onRecordHours: (id: number) => void
   onEditGoal: (g: StudyGoal) => void
+  onToggleComplete: (g: StudyGoal) => void
 }) {
   return (
     <div className="bg-black/35 backdrop-blur-xl border border-white/20 rounded-2xl p-4 transition hover:border-white/40">
@@ -251,6 +253,22 @@ const GoalCardItem = React.memo(function GoalCardItem({
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              onToggleComplete(goal)
+            }}
+            className={`p-2 sm:p-1.5 min-h-[36px] min-w-[36px] flex items-center justify-center active:scale-95 rounded-xl text-xs gap-1 transition cursor-pointer ${
+              goal.is_completed
+                ? 'bg-amber-400/20 text-amber-200 hover:bg-amber-400/30 border border-amber-400/30'
+                : 'bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 border border-emerald-400/30'
+            }`}
+            title={goal.is_completed ? 'Mở lại mục tiêu (chưa hoàn thành)' : 'Đánh dấu đã hoàn thành mục tiêu'}
+          >
+            <CheckCircle className={`w-4 h-4 ${goal.is_completed ? 'text-amber-300' : 'text-emerald-400'}`} />
+            <span className="hidden sm:inline">{goal.is_completed ? 'Mở lại' : 'Hoàn thành'}</span>
+          </button>
           <button
             onClick={() => onRecordHours(goal.id)}
             className="p-2 sm:p-1.5 min-h-[36px] min-w-[36px] flex items-center justify-center text-white/80 hover:text-white bg-white/10 active:scale-95 rounded-xl text-xs gap-1 transition"
@@ -361,6 +379,7 @@ const GoalsPanel = React.memo(function GoalsPanel({
   onOpenAddGoal,
   onRecordHours,
   onEditGoal,
+  onToggleComplete,
 }: {
   goals: StudyGoal[]
   filteredGoals: StudyGoal[]
@@ -369,6 +388,7 @@ const GoalsPanel = React.memo(function GoalsPanel({
   onOpenAddGoal: () => void
   onRecordHours: (id: number) => void
   onEditGoal: (g: StudyGoal) => void
+  onToggleComplete: (g: StudyGoal) => void
 }) {
   return (
     <div className="mt-6 space-y-4">
@@ -422,6 +442,7 @@ const GoalsPanel = React.memo(function GoalsPanel({
             goal={g}
             onRecordHours={onRecordHours}
             onEditGoal={onEditGoal}
+            onToggleComplete={onToggleComplete}
           />
         ))
       )}
@@ -1386,6 +1407,21 @@ export default function PomodoroApp() {
     setIsGoalModalOpen(true)
   }, [])
 
+  const handleToggleGoalComplete = useCallback(async (g: StudyGoal) => {
+    const nextState = !g.is_completed
+    try {
+      await focusService.updateGoal(g.id, { is_completed: nextState })
+      toast.success(
+        nextState
+          ? `Chúc mừng! Đã hoàn thành mục tiêu "${g.title}"! 🎉`
+          : `Đã mở lại mục tiêu "${g.title}"`
+      )
+      await loadData()
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || err?.message || 'Không thể cập nhật trạng thái mục tiêu')
+    }
+  }, [loadData])
+
   // Delete session
   const handleDeleteSession = useCallback(async (sessionId: number) => {
     if (!confirm('Bạn có chắc muốn xóa bản ghi này? Số giờ tương ứng sẽ được trừ lại.')) return
@@ -1924,6 +1960,7 @@ export default function PomodoroApp() {
             onOpenAddGoal={handleOpenGoalModal}
             onRecordHours={handleRecordHours}
             onEditGoal={handleEditGoal}
+            onToggleComplete={handleToggleGoalComplete}
           />
         )}
 

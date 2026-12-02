@@ -277,7 +277,10 @@ def update_goal(
         goal.is_completed = True
         if not goal.completed_at:
             goal.completed_at = now
-    elif "is_completed" not in update_dict:
+    elif "is_completed" in update_dict:
+        goal.is_completed = bool(update_dict["is_completed"])
+        goal.completed_at = (goal.completed_at or now) if goal.is_completed else None
+    else:
         goal.is_completed = False
         goal.completed_at = None
 

@@ -211,8 +211,7 @@ def _reconcile_parent_goals(db: Session, user_id: Optional[int]):
                 parent.is_completed = True
                 if not parent.completed_at:
                     parent.completed_at = now
-            else:
-                parent.is_completed = False
+            elif not parent.is_completed:
                 parent.completed_at = None
             parent.updated_at = now
             changed = True

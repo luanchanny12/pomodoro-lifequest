@@ -47,6 +47,7 @@ export const GoalModal: React.FC<GoalModalProps> = ({
   const [color, setColor] = useState('#E24A4A')
   const [category, setCategory] = useState('Học tập')
   const [notes, setNotes] = useState('')
+  const [isCompleted, setIsCompleted] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [availableParents, setAvailableParents] = useState<StudyGoal[]>([])
 
@@ -80,6 +81,7 @@ export const GoalModal: React.FC<GoalModalProps> = ({
       setColor(goalToEdit.color || '#E24A4A')
       setCategory(goalToEdit.category || 'Học tập')
       setNotes(goalToEdit.notes || '')
+      setIsCompleted(Boolean(goalToEdit.is_completed))
     } else {
       setTitle('')
       setGoalType('hours')
@@ -91,6 +93,7 @@ export const GoalModal: React.FC<GoalModalProps> = ({
       setColor('#E24A4A')
       setCategory('Tiếng Anh')
       setNotes('')
+      setIsCompleted(false)
     }
   }, [goalToEdit, isOpen])
 
@@ -135,6 +138,7 @@ export const GoalModal: React.FC<GoalModalProps> = ({
         color,
         category,
         notes: notes.trim(),
+        ...(goalToEdit ? { is_completed: isCompleted } : {}),
       }
 
       if (goalToEdit) {
@@ -395,6 +399,26 @@ export const GoalModal: React.FC<GoalModalProps> = ({
               className="w-full px-3.5 py-2 bg-[#101217] border border-white/10 rounded-xl text-white text-sm focus:outline-none focus:border-red-500/60 resize-none transition"
             />
           </div>
+
+          {/* Trạng thái hoàn thành khi chỉnh sửa */}
+          {goalToEdit && (
+            <label className="flex items-start gap-2.5 p-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={isCompleted}
+                onChange={(e) => setIsCompleted(e.target.checked)}
+                className="mt-0.5 w-4 h-4 rounded text-emerald-500 focus:ring-emerald-500"
+              />
+              <div>
+                <span className="text-xs font-bold text-emerald-300 block">
+                  Đánh dấu đã hoàn thành mục tiêu này
+                </span>
+                <span className="text-[11px] text-white/60 block">
+                  Dùng khi bạn đã thi xong hoặc hoàn tất sớm dù chưa đủ số giờ dự kiến ban đầu.
+                </span>
+              </div>
+            </label>
+          )}
 
           {/* Buttons */}
           <div className="flex items-center justify-between pt-3 border-t border-white/10">
