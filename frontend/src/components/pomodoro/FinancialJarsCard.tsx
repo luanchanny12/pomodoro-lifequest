@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import {
   AlertCircle,
   ArrowDownRight,
+  ArrowLeftRight,
   ArrowUpRight,
   BookOpen,
   Calendar,
@@ -9,6 +10,7 @@ import {
   ChevronRight,
   Clock,
   DollarSign,
+  Edit3,
   Flame,
   HelpCircle,
   Layers,
@@ -21,6 +23,7 @@ import {
   Shield,
   Sparkles,
   SlidersHorizontal,
+  Trash2,
   TrendingUp,
   Wallet,
   Zap,
@@ -29,6 +32,7 @@ import { toast } from 'sonner'
 import {
   focusService,
   type FinancialJar,
+  type FinancialSubGoal,
   type JarTransaction,
   type TetEarningPlan,
   type DualCoachAdvice,
@@ -36,6 +40,13 @@ import {
 } from '@/services/focusService'
 import { OFFICIAL_PHENIKAA_K17_SCHEDULE, DEFAULT_FINANCIAL_JARS } from '@/utils/phenikaaSchedules'
 import { ImportSchoolScheduleModal } from './ImportSchoolScheduleModal'
+import {
+  AllocateSubGoalModal,
+  JarEditorModal,
+  JarSubGoalsSection,
+  JarTransferModal,
+  SubGoalFormModal,
+} from './FinancialSubGoalsModals'
 
 interface Props {
   className?: string
@@ -72,6 +83,17 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
   const [isTemplatePickerOpen, setIsTemplatePickerOpen] = useState(false)
   const [isSavingPlan, setIsSavingPlan] = useState(false)
   const [isApplyingTemplate, setIsApplyingTemplate] = useState(false)
+
+  // Sub-goals, Custom Jars & Transfer Modals
+  const [subGoalModalJar, setSubGoalModalJar] = useState<FinancialJar | null>(null)
+  const [editingSubGoal, setEditingSubGoal] = useState<FinancialSubGoal | null>(null)
+  const [isJarEditorOpen, setIsJarEditorOpen] = useState(false)
+  const [editingJar, setEditingJar] = useState<FinancialJar | null>(null)
+  const [isTransferModalOpen, setIsTransferModalOpen] = useState(false)
+  const [allocatingTarget, setAllocatingTarget] = useState<{
+    jar: FinancialJar
+    subGoal: FinancialSubGoal
+  } | null>(null)
 
   // Plan Edit Form
   const [formPlanName, setFormPlanName] = useState('Kế Hoạch Tài Chính')
@@ -313,6 +335,16 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
     }
   }
 
+  const handleDeleteJar = async (jar: FinancialJar) => {
+    try {
+      await focusService.deleteFinancialJar(jar.id)
+      toast.success(`Đã xóa hũ "${jar.name}"`)
+      loadData()
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || err?.message || 'Không thể xóa hũ này!')
+    }
+  }
+
   if (isLoading) {
     return (
       <div className="p-8 text-center rounded-2xl border border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-900/60 animate-pulse">
@@ -328,9 +360,13 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
   const dailyTarget = plan?.daily_target_needed || 250000
   const todayEarned = plan?.today_earned || 0
   const dailyProgress = Math.min(100, Math.round((todayEarned / (dailyTarget || 1)) * 100))
-  const totalSaved = jars.reduce((sum, j) => sum + (j.current_balance || 0), 0)
+  const totalSaved = jars.reduce(
+    (sum, j) => sum + (j.effective_achieved_amount ?? j.current_balance ?? 0),
+    0
+  )
   const totalTarget = plan?.tet_target_amount || 1
   const overallProgress = Math.min(100, Math.round((totalSaved / totalTarget) * 100))
+  const tetAchieved = tetJar?.effective_achieved_amount ?? tetJar?.current_balance ?? 0
 
   return (
     <div
@@ -508,7 +544,7 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
             </div>
             <div className="flex items-baseline gap-2 mb-2">
               <span className="text-xl font-extrabold text-slate-900 dark:text-slate-100">
-                {(tetJar?.current_balance || 0).toLocaleString('vi-VN')}đ
+                {tetAchieved.toLocaleString('vi-VN')}đ
               </span>
               <span className="text-xs text-slate-500">
                 / {(plan?.tet_target_amount || 15000000).toLocaleString('vi-VN')}đ
@@ -521,7 +557,10 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
               />
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-2">
-              Tiến độ tích lũy: <b>{tetJar?.progress_percent || 0}%</b> quỹ tiêu Tết sung túc.
+              Tiến độ tích lũy: <b>{tetJar?.progress_percent || 0}%</b>
+              {(tetJar?.sub_goals_completed_amount || 0) > 0
+                ? ` (đã xong ${(tetJar?.sub_goals_completed_amount || 0).toLocaleString('vi-VN')}đ mục tiêu con)`
+                : ' quỹ tiêu Tết sung túc.'}
             </p>
           </div>
 
@@ -559,55 +598,123 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
           </div>
         </div>
 
-        {/* 3. Grid 4 Hũ Tài Chính Cá Nhân */}
+        {/* 3. Grid Các Hũ Tài Chính & Mục Tiêu Con */}
         <div>
-          <div className="flex justify-between items-center mb-3">
+          <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
             <h4 className="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-              <PieChart className="w-4 h-4 text-amber-500" /> 4 Hũ Tài Chính Của Bạn
+              <PieChart className="w-4 h-4 text-amber-500" /> Các Hũ Tài Chính Của Bạn ({jars.length} hũ)
             </h4>
-            <span className="text-xs text-slate-400">Tự động cân đối thu nhập & chi tiêu</span>
+            <div className="flex items-center gap-2">
+              {jars.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => setIsTransferModalOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-600 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 rounded-lg border border-blue-200/80 dark:border-blue-800/60 transition cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-3 h-3" /> Chuyển tiền hũ
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingJar(null)
+                  setIsJarEditorOpen(true)
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 rounded-lg border border-emerald-200/80 dark:border-emerald-800/60 transition cursor-pointer"
+              >
+                <Plus className="w-3 h-3" /> Tạo hũ mới
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-            {jars.map((jar) => (
-              <div
-                key={jar.id}
-                className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/40 hover:shadow-md transition-all flex flex-col justify-between"
-              >
-                <div>
-                  <div className="flex justify-between items-start mb-2">
-                    <span className="text-2xl">{jar.icon}</span>
-                    <span
-                      className="px-2 py-0.5 text-[10px] font-bold rounded-md"
-                      style={{ backgroundColor: `${jar.color}15`, color: jar.color }}
-                    >
-                      {jar.progress_percent}%
-                    </span>
-                  </div>
-                  <h5 className="font-bold text-sm text-slate-800 dark:text-slate-100">
-                    {jar.name}
-                  </h5>
-                  <p className="text-[11px] text-slate-400 line-clamp-1 mb-3">{jar.note}</p>
-                </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {jars.map((jar) => {
+              const achieved = jar.effective_achieved_amount ?? jar.current_balance
+              const subDoneAmt = jar.sub_goals_completed_amount ?? 0
+              const canDelete = jar.jar_type !== 'TET' && jar.jar_type !== 'LIVING'
+              return (
+                <div
+                  key={jar.id}
+                  className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/40 hover:shadow-md transition-all flex flex-col justify-between"
+                >
+                  <div>
+                    <div className="flex justify-between items-start mb-2">
+                      <span className="text-2xl">{jar.icon}</span>
+                      <div className="flex items-center gap-1">
+                        <span
+                          className="px-2 py-0.5 text-[10px] font-bold rounded-md"
+                          style={{ backgroundColor: `${jar.color}15`, color: jar.color }}
+                        >
+                          {jar.progress_percent}%
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingJar(jar)
+                            setIsJarEditorOpen(true)
+                          }}
+                          className="p-1 text-slate-400 hover:text-blue-500 rounded transition cursor-pointer"
+                          title="Chỉnh sửa hũ"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteJar(jar)}
+                            className="p-1 text-slate-400 hover:text-rose-500 rounded transition cursor-pointer"
+                            title="Xóa hũ tùy chỉnh"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <h5 className="font-bold text-sm text-slate-800 dark:text-slate-100">
+                      {jar.name}
+                    </h5>
+                    <p className="text-[11px] text-slate-400 line-clamp-1 mb-3">{jar.note}</p>
 
-                <div>
-                  <div className="flex justify-between items-baseline mb-1.5">
-                    <span className="text-base font-extrabold text-slate-900 dark:text-slate-100">
-                      {jar.current_balance.toLocaleString('vi-VN')}đ
-                    </span>
-                    <span className="text-[11px] text-slate-400">
-                      / {jar.target_amount.toLocaleString('vi-VN')}đ
-                    </span>
+                    <div className="flex justify-between items-baseline mb-1">
+                      <span className="text-base font-extrabold text-slate-900 dark:text-slate-100">
+                        {achieved.toLocaleString('vi-VN')}đ
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        / {jar.target_amount.toLocaleString('vi-VN')}đ
+                      </span>
+                    </div>
+                    {subDoneAmt > 0 && (
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 mb-1.5">
+                        Tiền mặt: <b>{jar.current_balance.toLocaleString('vi-VN')}đ</b> • Mục tiêu con:{' '}
+                        <b className="text-emerald-600 dark:text-emerald-400">
+                          {subDoneAmt.toLocaleString('vi-VN')}đ
+                        </b>
+                      </p>
+                    )}
+                    <div className="w-full bg-slate-100 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{ width: `${jar.progress_percent}%`, backgroundColor: jar.color }}
+                      />
+                    </div>
                   </div>
-                  <div className="w-full bg-slate-100 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden">
-                    <div
-                      className="h-full rounded-full transition-all duration-300"
-                      style={{ width: `${jar.progress_percent}%`, backgroundColor: jar.color }}
-                    />
-                  </div>
+
+                  <JarSubGoalsSection
+                    jar={jar}
+                    onOpenCreate={(targetJar) => {
+                      setEditingSubGoal(null)
+                      setSubGoalModalJar(targetJar)
+                    }}
+                    onOpenEdit={(targetJar, sg) => {
+                      setEditingSubGoal(sg)
+                      setSubGoalModalJar(targetJar)
+                    }}
+                    onOpenAllocate={(targetJar, sg) => setAllocatingTarget({ jar: targetJar, subGoal: sg })}
+                    onRefresh={loadData}
+                  />
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         </div>
 
@@ -1326,6 +1433,40 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
         onClose={() => setIsSchoolModalOpen(false)}
         schedules={schoolSchedules}
         onRefresh={loadData}
+      />
+
+      {/* --- MODALS MỤC TIÊU CON, TẠO/SỬA HŨ & CHUYỂN TIỀN --- */}
+      <SubGoalFormModal
+        isOpen={Boolean(subGoalModalJar)}
+        jar={subGoalModalJar}
+        editingSubGoal={editingSubGoal}
+        onClose={() => {
+          setSubGoalModalJar(null)
+          setEditingSubGoal(null)
+        }}
+        onSaved={loadData}
+      />
+      <JarEditorModal
+        isOpen={isJarEditorOpen}
+        editingJar={editingJar}
+        onClose={() => {
+          setIsJarEditorOpen(false)
+          setEditingJar(null)
+        }}
+        onSaved={loadData}
+      />
+      <JarTransferModal
+        isOpen={isTransferModalOpen}
+        jars={jars}
+        onClose={() => setIsTransferModalOpen(false)}
+        onTransferred={loadData}
+      />
+      <AllocateSubGoalModal
+        isOpen={Boolean(allocatingTarget)}
+        jar={allocatingTarget?.jar || null}
+        subGoal={allocatingTarget?.subGoal || null}
+        onClose={() => setAllocatingTarget(null)}
+        onAllocated={loadData}
       />
     </div>
   )

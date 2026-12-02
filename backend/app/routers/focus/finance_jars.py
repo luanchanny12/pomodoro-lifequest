@@ -4,12 +4,13 @@ from typing import List, Optional, Dict, Any
 
 logger = logging.getLogger(__name__)
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, desc
 
 from app.database import get_db
 from app.models import (
     FinancialJar,
+    FinancialSubGoal,
     JarTransaction,
     TetEarningPlan,
     SchoolClassSchedule,
@@ -18,6 +19,11 @@ from app.schemas import (
     FinancialJarCreate,
     FinancialJarUpdate,
     FinancialJarResponse,
+    FinancialSubGoalCreate,
+    FinancialSubGoalUpdate,
+    FinancialSubGoalAllocateRequest,
+    FinancialSubGoalResponse,
+    JarTransferRequest,
     JarTransactionCreate,
     JarTransactionResponse,
     GigDepositRequest,
@@ -183,7 +189,7 @@ DAY_NAME_MAP = {
 
 
 def _get_or_create_default_jars(db: Session, user_id: Optional[int]) -> List[FinancialJar]:
-    query = db.query(FinancialJar)
+    query = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals))
     if user_id:
         query = query.filter(FinancialJar.user_id == user_id)
     else:
@@ -244,32 +250,77 @@ def _get_or_create_tet_plan(db: Session, user_id: Optional[int]) -> TetEarningPl
     return plan
 
 
+def _format_sub_goal_response(sg: FinancialSubGoal) -> FinancialSubGoalResponse:
+    target = round(float(sg.target_amount or 0), 0)
+    saved = round(float(sg.saved_amount or 0), 0)
+    if sg.is_completed and target > 0 and saved < target:
+        saved = target
+    pct = 100.0 if sg.is_completed else (
+        round(min(100.0, max(0.0, (saved / target) * 100.0)), 1) if target > 0 else 0.0
+    )
+    return FinancialSubGoalResponse(
+        id=sg.id,
+        jar_id=sg.jar_id,
+        user_id=sg.user_id,
+        title=sg.title,
+        target_amount=target,
+        saved_amount=saved,
+        icon=sg.icon or "🎯",
+        note=sg.note,
+        is_completed=bool(sg.is_completed),
+        completed_at=sg.completed_at,
+        order_index=sg.order_index or 0,
+        progress_percent=pct,
+        created_at=sg.created_at,
+        updated_at=sg.updated_at,
+    )
+
+
 def _format_jar_response(jar: FinancialJar) -> FinancialJarResponse:
+    raw_subs = list(getattr(jar, "sub_goals", None) or [])
+    sub_goals = [_format_sub_goal_response(sg) for sg in raw_subs]
+    sub_target_total = round(sum(sg.target_amount for sg in sub_goals), 0)
+    sub_completed_total = round(sum(sg.saved_amount for sg in sub_goals), 0)
+    cash_balance = round(float(jar.current_balance or 0), 0)
+    effective_achieved = round(max(0.0, cash_balance) + sub_completed_total, 0)
+    target_val = round(float(jar.target_amount or 0), 0)
+    unallocated_target = round(max(0.0, target_val - sub_target_total), 0)
+
     pct = 0.0
-    if jar.target_amount and jar.target_amount > 0:
-        pct = round(min(100.0, max(0.0, (jar.current_balance / jar.target_amount) * 100.0)), 1)
+    if target_val > 0:
+        pct = round(min(100.0, max(0.0, (effective_achieved / target_val) * 100.0)), 1)
     return FinancialJarResponse(
         id=jar.id,
         user_id=jar.user_id,
         name=jar.name,
         jar_type=jar.jar_type,
-        target_amount=round(float(jar.target_amount or 0), 0),
-        current_balance=round(float(jar.current_balance or 0), 0),
+        target_amount=target_val,
+        current_balance=cash_balance,
         icon=jar.icon,
         color=jar.color,
         note=jar.note,
         progress_percent=pct,
+        sub_goals=sub_goals,
+        sub_goals_target_total=sub_target_total,
+        sub_goals_completed_amount=sub_completed_total,
+        unallocated_target_amount=unallocated_target,
+        effective_achieved_amount=effective_achieved,
         created_at=jar.created_at,
         updated_at=jar.updated_at,
     )
 
 
 def _format_plan_response(plan: TetEarningPlan, db: Session, user_id: Optional[int]) -> TetEarningPlanResponse:
-    tet_jar = db.query(FinancialJar).filter(
-        FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None),
-        FinancialJar.jar_type == "TET",
-    ).first()
-    current_savings = round(float(tet_jar.current_balance), 0) if tet_jar else 0.0
+    tet_jar = (
+        db.query(FinancialJar)
+        .options(joinedload(FinancialJar.sub_goals))
+        .filter(
+            FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None),
+            FinancialJar.jar_type == "TET",
+        )
+        .first()
+    )
+    current_savings = _format_jar_response(tet_jar).effective_achieved_amount if tet_jar else 0.0
 
     today = vn_today()
     tet_date = plan.tet_date or datetime.date(2027, 2, 6)
@@ -476,6 +527,297 @@ def delete_jar(
     db.delete(jar)
     db.commit()
     return {"status": "success", "message": f"Đã xóa hũ {jar.name} thành công."}
+
+
+# --- 1B. SUB-GOALS (MỤC TIÊU CON TRONG HŨ) & JAR TRANSFER ---
+
+def _validate_positive_money(amount: float, label: str = "Số tiền") -> float:
+    val = round(float(amount or 0), 0)
+    if val <= 0:
+        raise HTTPException(status_code=400, detail=f"{label} phải lớn hơn 0đ!")
+    if val > 500_000_000:
+        raise HTTPException(status_code=400, detail=f"{label} một lần không được vượt quá 500.000.000đ!")
+    return val
+
+
+@router.get("/jars/{jar_id}/sub-goals", response_model=List[FinancialSubGoalResponse])
+def list_jar_sub_goals(
+    jar_id: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Lấy danh sách mục tiêu con của một hũ tài chính."""
+    jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == jar_id).first()
+    if not jar:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hũ tài chính!")
+    _verify_resource_ownership(jar, user)
+    return [_format_sub_goal_response(sg) for sg in (jar.sub_goals or [])]
+
+
+@router.post("/jars/{jar_id}/sub-goals", response_model=FinancialSubGoalResponse, status_code=201)
+def create_jar_sub_goal(
+    jar_id: int,
+    payload: FinancialSubGoalCreate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Tạo một mục tiêu con mới (VD: Mua máy chiếu 3.5tr, Quần áo Tết 2tr) bên trong hũ cha."""
+    jar = db.query(FinancialJar).filter(FinancialJar.id == jar_id).first()
+    if not jar:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hũ tài chính!")
+    _verify_resource_ownership(jar, user)
+
+    clean_title = (payload.title or "").strip()
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="Tên mục tiêu con không được để trống!")
+    if len(clean_title) > 120:
+        raise HTTPException(status_code=400, detail="Tên mục tiêu con không được vượt quá 120 ký tự!")
+
+    target = _validate_positive_money(payload.target_amount, "Số tiền mục tiêu con")
+    saved = max(0.0, round(float(payload.saved_amount or 0), 0))
+    is_done = bool(payload.is_completed)
+    now = vn_now()
+
+    if is_done and saved < target:
+        saved = target
+    elif not is_done and target > 0 and saved >= target:
+        is_done = True
+
+    max_order = (
+        db.query(func.coalesce(func.max(FinancialSubGoal.order_index), -1))
+        .filter(FinancialSubGoal.jar_id == jar.id)
+        .scalar()
+    )
+
+    sg = FinancialSubGoal(
+        jar_id=jar.id,
+        user_id=jar.user_id,
+        title=clean_title,
+        target_amount=target,
+        saved_amount=saved,
+        icon=(payload.icon or "🎯").strip() or "🎯",
+        note=payload.note.strip() if payload.note else None,
+        is_completed=is_done,
+        completed_at=now if is_done else None,
+        order_index=int(max_order) + 1,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(sg)
+    db.commit()
+    db.refresh(sg)
+    return _format_sub_goal_response(sg)
+
+
+@router.put("/sub-goals/{sub_goal_id}", response_model=FinancialSubGoalResponse)
+def update_sub_goal(
+    sub_goal_id: int,
+    payload: FinancialSubGoalUpdate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Cập nhật thông tin mục tiêu con."""
+    sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == sub_goal_id).first()
+    if not sg:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu con!")
+    _verify_resource_ownership(sg, user)
+
+    if payload.title is not None:
+        clean_title = payload.title.strip()
+        if not clean_title:
+            raise HTTPException(status_code=400, detail="Tên mục tiêu con không được để trống!")
+        sg.title = clean_title
+    if payload.target_amount is not None:
+        sg.target_amount = _validate_positive_money(payload.target_amount, "Số tiền mục tiêu con")
+    if payload.saved_amount is not None:
+        if payload.saved_amount < 0:
+            raise HTTPException(status_code=400, detail="Số tiền đã tích không được là số âm!")
+        sg.saved_amount = round(float(payload.saved_amount), 0)
+    if payload.icon is not None:
+        sg.icon = payload.icon.strip() or "🎯"
+    if payload.note is not None:
+        sg.note = payload.note.strip() if payload.note else None
+    if payload.order_index is not None:
+        sg.order_index = int(payload.order_index)
+    if payload.is_completed is not None:
+        sg.is_completed = bool(payload.is_completed)
+        if sg.is_completed:
+            sg.completed_at = sg.completed_at or vn_now()
+            if sg.saved_amount < sg.target_amount:
+                sg.saved_amount = sg.target_amount
+        else:
+            sg.completed_at = None
+            if payload.saved_amount is None and sg.saved_amount == sg.target_amount:
+                sg.saved_amount = 0.0
+
+    sg.updated_at = vn_now()
+    db.commit()
+    db.refresh(sg)
+    return _format_sub_goal_response(sg)
+
+
+@router.patch("/sub-goals/{sub_goal_id}/toggle", response_model=FinancialSubGoalResponse)
+def toggle_sub_goal(
+    sub_goal_id: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Đánh dấu nhanh Hoàn thành / Chưa hoàn thành mục tiêu con."""
+    sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == sub_goal_id).first()
+    if not sg:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu con!")
+    _verify_resource_ownership(sg, user)
+
+    now = vn_now()
+    sg.is_completed = not bool(sg.is_completed)
+    if sg.is_completed:
+        sg.completed_at = now
+        if sg.saved_amount < sg.target_amount:
+            sg.saved_amount = sg.target_amount
+    else:
+        sg.completed_at = None
+        if sg.saved_amount >= sg.target_amount:
+            sg.saved_amount = 0.0
+    sg.updated_at = now
+
+    db.commit()
+    db.refresh(sg)
+    return _format_sub_goal_response(sg)
+
+
+@router.post("/sub-goals/{sub_goal_id}/allocate", response_model=FinancialJarResponse)
+def allocate_to_sub_goal(
+    sub_goal_id: int,
+    payload: FinancialSubGoalAllocateRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Phân bổ một khoản tiền từ số dư tiền mặt của hũ cha sang mục tiêu con."""
+    sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == sub_goal_id).first()
+    if not sg:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu con!")
+    _verify_resource_ownership(sg, user)
+
+    jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == sg.jar_id).first()
+    if not jar:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hũ tài chính cha!")
+    _verify_resource_ownership(jar, user)
+
+    alloc_amount = _validate_positive_money(payload.amount, "Số tiền phân bổ")
+    current_bal = round(float(jar.current_balance or 0), 0)
+    if current_bal <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Hũ '{jar.name}' hiện đang có 0đ, chưa có tiền mặt khả dụng để phân bổ vào '{sg.title}'!",
+        )
+    if current_bal < alloc_amount:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Số dư trong '{jar.name}' chỉ còn {current_bal:,.0f}đ, không đủ phân bổ {alloc_amount:,.0f}đ!",
+        )
+
+    now = vn_now()
+    jar.current_balance = round(current_bal - alloc_amount, 0)
+    jar.updated_at = now
+    sg.saved_amount = round(float(sg.saved_amount or 0) + alloc_amount, 0)
+    if sg.target_amount > 0 and sg.saved_amount >= sg.target_amount:
+        sg.is_completed = True
+        sg.completed_at = sg.completed_at or now
+    sg.updated_at = now
+
+    desc_note = payload.note.strip() if payload.note else f"Phân bổ vào mục tiêu con: {sg.title}"
+    tx = JarTransaction(
+        jar_id=jar.id,
+        user_id=jar.user_id,
+        amount=-alloc_amount,
+        transaction_type="SUBGOAL_ALLOCATE",
+        category="muc_tieu_con",
+        description=desc_note,
+        transaction_time=now,
+    )
+    db.add(tx)
+    db.commit()
+    db.refresh(jar)
+    return _format_jar_response(jar)
+
+
+@router.delete("/sub-goals/{sub_goal_id}")
+def delete_sub_goal(
+    sub_goal_id: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Xóa một mục tiêu con khỏi hũ."""
+    sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == sub_goal_id).first()
+    if not sg:
+        raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu con!")
+    _verify_resource_ownership(sg, user)
+
+    title = sg.title
+    db.delete(sg)
+    db.commit()
+    return {"status": "success", "message": f"Đã xóa mục tiêu con '{title}' thành công."}
+
+
+@router.post("/jars/transfer")
+def transfer_between_jars(
+    payload: JarTransferRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Chuyển tiền giữa hai hũ tài chính thuộc cùng người dùng."""
+    if payload.from_jar_id == payload.to_jar_id:
+        raise HTTPException(status_code=400, detail="Hũ nguồn và hũ đích phải khác nhau!")
+
+    from_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == payload.from_jar_id).first()
+    to_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == payload.to_jar_id).first()
+    if not from_jar or not to_jar:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hũ nguồn hoặc hũ đích!")
+    _verify_resource_ownership(from_jar, user)
+    _verify_resource_ownership(to_jar, user)
+
+    amount = _validate_positive_money(payload.amount, "Số tiền chuyển")
+    from_bal = round(float(from_jar.current_balance or 0), 0)
+    if from_bal <= 0 or from_bal < amount:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Số dư hũ '{from_jar.name}' ({from_bal:,.0f}đ) không đủ để chuyển {amount:,.0f}đ!",
+        )
+
+    now = vn_now()
+    note_suffix = f" ({payload.note.strip()})" if payload.note and payload.note.strip() else ""
+    from_jar.current_balance = round(from_bal - amount, 0)
+    from_jar.updated_at = now
+    to_jar.current_balance = round(float(to_jar.current_balance or 0) + amount, 0)
+    to_jar.updated_at = now
+
+    db.add(JarTransaction(
+        jar_id=from_jar.id,
+        user_id=from_jar.user_id,
+        amount=-amount,
+        transaction_type="TRANSFER",
+        category="chuyen_hu",
+        description=f"Chuyển sang {to_jar.name}{note_suffix}",
+        transaction_time=now,
+    ))
+    db.add(JarTransaction(
+        jar_id=to_jar.id,
+        user_id=to_jar.user_id,
+        amount=amount,
+        transaction_type="TRANSFER",
+        category="chuyen_hu",
+        description=f"Nhận từ {from_jar.name}{note_suffix}",
+        transaction_time=now,
+    ))
+    db.commit()
+    db.refresh(from_jar)
+    db.refresh(to_jar)
+    return {
+        "status": "success",
+        "message": f"Đã chuyển {amount:,.0f}đ từ {from_jar.name} sang {to_jar.name}!",
+        "from_jar": _format_jar_response(from_jar),
+        "to_jar": _format_jar_response(to_jar),
+    }
 
 
 # --- 2. TRANSACTIONS & FAST EXPENSE / GIG DEPOSIT ---

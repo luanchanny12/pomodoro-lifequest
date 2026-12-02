@@ -1209,6 +1209,54 @@ class ParseScheduleTextRequest(BaseModel):
 
 # --- Financial Jars, Tet Earning Plan & School Schedule Schemas ---
 
+class FinancialSubGoalCreate(BaseModel):
+    title: str
+    target_amount: float = 0.0
+    saved_amount: float = 0.0
+    is_completed: bool = False
+    icon: Optional[str] = "🎯"
+    note: Optional[str] = None
+
+
+class FinancialSubGoalUpdate(BaseModel):
+    title: Optional[str] = None
+    target_amount: Optional[float] = None
+    saved_amount: Optional[float] = None
+    is_completed: Optional[bool] = None
+    icon: Optional[str] = None
+    note: Optional[str] = None
+    order_index: Optional[int] = None
+
+
+class FinancialSubGoalAllocateRequest(BaseModel):
+    amount: float
+    note: Optional[str] = None
+
+
+class JarTransferRequest(BaseModel):
+    from_jar_id: int
+    to_jar_id: int
+    amount: float
+    note: Optional[str] = None
+
+
+class FinancialSubGoalResponse(BaseModel):
+    id: int
+    jar_id: int
+    user_id: Optional[int] = None
+    title: str
+    target_amount: float
+    saved_amount: float
+    icon: Optional[str] = "🎯"
+    note: Optional[str] = None
+    is_completed: bool = False
+    completed_at: Optional[datetime.datetime] = None
+    order_index: int = 0
+    progress_percent: float = 0.0
+    created_at: Optional[datetime.datetime] = None
+    updated_at: Optional[datetime.datetime] = None
+
+
 class FinancialJarCreate(BaseModel):
     name: str
     jar_type: Optional[str] = "CUSTOM"  # TET, LIVING, SKILL, EMERGENCY, CUSTOM
@@ -1239,6 +1287,11 @@ class FinancialJarResponse(BaseModel):
     color: Optional[str] = None
     note: Optional[str] = None
     progress_percent: float = 0.0
+    sub_goals: List[FinancialSubGoalResponse] = []
+    sub_goals_target_total: float = 0.0
+    sub_goals_completed_amount: float = 0.0
+    unallocated_target_amount: float = 0.0
+    effective_achieved_amount: float = 0.0
     created_at: Optional[datetime.datetime] = None
     updated_at: Optional[datetime.datetime] = None
 

@@ -323,6 +323,23 @@ export interface AIBuddyPrompt {
   mood: 'friendly' | 'urgent' | 'celebrating' | 'cozy'
 }
 
+export interface FinancialSubGoal {
+  id: number
+  jar_id: number
+  user_id?: number
+  title: string
+  target_amount: number
+  saved_amount: number
+  icon?: string
+  note?: string
+  is_completed: boolean
+  completed_at?: string
+  order_index: number
+  progress_percent: number
+  created_at?: string
+  updated_at?: string
+}
+
 export interface FinancialJar {
   id: number
   user_id?: number
@@ -334,6 +351,11 @@ export interface FinancialJar {
   color?: string
   note?: string
   progress_percent: number
+  sub_goals?: FinancialSubGoal[]
+  sub_goals_target_total?: number
+  sub_goals_completed_amount?: number
+  unallocated_target_amount?: number
+  effective_achieved_amount?: number
   created_at?: string
   updated_at?: string
 }
@@ -1047,6 +1069,58 @@ export const focusService = {
 
   deleteFinancialJar: async (jar_id: number): Promise<{ status: string; message: string }> => {
     const res = await api.delete(`/finance/jars/${jar_id}`)
+    return res.data
+  },
+
+  createSubGoal: async (
+    jar_id: number,
+    data: {
+      title: string
+      target_amount: number
+      saved_amount?: number
+      is_completed?: boolean
+      icon?: string
+      note?: string
+    }
+  ): Promise<FinancialSubGoal> => {
+    const res = await api.post(`/finance/jars/${jar_id}/sub-goals`, data)
+    return res.data
+  },
+
+  updateSubGoal: async (
+    sub_goal_id: number,
+    data: Partial<FinancialSubGoal>
+  ): Promise<FinancialSubGoal> => {
+    const res = await api.put(`/finance/sub-goals/${sub_goal_id}`, data)
+    return res.data
+  },
+
+  toggleSubGoal: async (sub_goal_id: number): Promise<FinancialSubGoal> => {
+    const res = await api.patch(`/finance/sub-goals/${sub_goal_id}/toggle`)
+    return res.data
+  },
+
+  allocateToSubGoal: async (
+    sub_goal_id: number,
+    amount: number,
+    note?: string
+  ): Promise<FinancialJar> => {
+    const res = await api.post(`/finance/sub-goals/${sub_goal_id}/allocate`, { amount, note })
+    return res.data
+  },
+
+  deleteSubGoal: async (sub_goal_id: number): Promise<{ status: string; message: string }> => {
+    const res = await api.delete(`/finance/sub-goals/${sub_goal_id}`)
+    return res.data
+  },
+
+  transferBetweenJars: async (data: {
+    from_jar_id: number
+    to_jar_id: number
+    amount: number
+    note?: string
+  }): Promise<{ status: string; message: string; from_jar: FinancialJar; to_jar: FinancialJar }> => {
+    const res = await api.post('/finance/jars/transfer', data)
     return res.data
   },
 

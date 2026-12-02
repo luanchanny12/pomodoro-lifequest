@@ -510,6 +510,32 @@ class FinancialJar(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     transactions = relationship("JarTransaction", back_populates="jar", cascade="all, delete-orphan")
+    sub_goals = relationship(
+        "FinancialSubGoal",
+        back_populates="jar",
+        cascade="all, delete-orphan",
+        order_by="FinancialSubGoal.order_index, FinancialSubGoal.id",
+    )
+
+
+class FinancialSubGoal(Base):
+    """Mục tiêu nhỏ (mục tiêu con) nằm trong một Hũ tài chính lớn."""
+    __tablename__ = "financial_sub_goals"
+    id = Column(Integer, primary_key=True, index=True)
+    jar_id = Column(Integer, ForeignKey("financial_jars.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    title = Column(String, nullable=False)
+    target_amount = Column(Float, nullable=False, default=0.0)
+    saved_amount = Column(Float, nullable=False, default=0.0)
+    icon = Column(String, default="🎯")
+    note = Column(Text, nullable=True)
+    is_completed = Column(Boolean, default=False)
+    completed_at = Column(DateTime, nullable=True)
+    order_index = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    jar = relationship("FinancialJar", back_populates="sub_goals")
 
 
 class JarTransaction(Base):

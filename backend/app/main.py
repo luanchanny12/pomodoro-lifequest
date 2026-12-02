@@ -99,6 +99,7 @@ async def lifespan(app: FastAPI):
             "CREATE INDEX IF NOT EXISTS ix_study_session_logs_session_date ON study_session_logs (session_date)",
             "CREATE INDEX IF NOT EXISTS ix_study_session_logs_user_id ON study_session_logs (user_id)",
             "CREATE INDEX IF NOT EXISTS ix_daily_matrix_tasks_user_date ON daily_matrix_tasks (user_id, date)",
+            "CREATE INDEX IF NOT EXISTS ix_financial_sub_goals_jar_user ON financial_sub_goals (jar_id, user_id)",
         ]:
             try:
                 db.execute(text(idx_stmt))
