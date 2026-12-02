@@ -8,16 +8,19 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from app.database import get_db
+import datetime
 from app.models import (
     NotificationSetting,
     FinancialJar,
     JarTransaction,
     TetEarningPlan,
     SchoolClassSchedule,
+    SchoolClassAttendance,
 )
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional
 from app.routers.focus.common import _get_real_user, vn_today, vn_now
+from app.services.phenikaa_sync import is_class_scheduled_on_date
 
 router = APIRouter()
 
@@ -226,6 +229,69 @@ async def telegram_webhook(
         if not token:
             return {"ok": True}
 
+        # Nút Điểm danh đi học: attend_yes_<schedule_id>_<YYYY-MM-DD>, attend_off_..., attend_undo_...
+        attend_match = re.match(r"^attend_(yes|off|undo)_(\d+)_(\d{4}-\d{2}-\d{2})$", data)
+        if attend_match:
+            act = attend_match.group(1)
+            sched_id = int(attend_match.group(2))
+            cls_date = datetime.date.fromisoformat(attend_match.group(3))
+
+            sched = db.query(SchoolClassSchedule).filter(SchoolClassSchedule.id == sched_id).first()
+            if not sched:
+                answer_telegram_callback(token, cq_id, "Không tìm thấy môn học!")
+                return {"ok": True}
+
+            att_q = db.query(SchoolClassAttendance).filter(
+                SchoolClassAttendance.schedule_id == sched_id,
+                SchoolClassAttendance.class_date == cls_date,
+            )
+            if user_id:
+                att_q = att_q.filter(SchoolClassAttendance.user_id == user_id)
+            else:
+                att_q = att_q.filter(SchoolClassAttendance.user_id.is_(None))
+            att = att_q.first()
+
+            new_status = "attended" if act == "yes" else ("cancelled" if act == "off" else "pending")
+            now_dt = vn_now()
+            if not att:
+                att = SchoolClassAttendance(
+                    user_id=user_id,
+                    schedule_id=sched_id,
+                    class_date=cls_date,
+                    status=new_status,
+                    checked_in_at=now_dt if new_status == "attended" else None,
+                )
+                db.add(att)
+            else:
+                att.status = new_status
+                att.checked_in_at = now_dt if new_status == "attended" else None
+            db.commit()
+
+            if new_status == "attended":
+                answer_telegram_callback(token, cq_id, f"Đã điểm danh {sched.course_name}!")
+                status_banner = f"✅ <b>ĐÃ ĐI HỌC</b> (Check-in lúc {now_dt.strftime('%H:%M')})"
+            elif new_status == "cancelled":
+                answer_telegram_callback(token, cq_id, "Đã đánh dấu hôm nay nghỉ/hủy lớp.")
+                status_banner = "🚫 <b>HÔM NAY NGHỈ / HỦY LỚP</b>"
+            else:
+                answer_telegram_callback(token, cq_id, "Đã đặt lại trạng thái chưa điểm danh.")
+                status_banner = "⏳ <b>CHƯA ĐIỂM DANH</b>"
+
+            reply_text = (
+                f"{status_banner}\n\n"
+                f"📚 <b>Môn:</b> {sched.course_name}\n"
+                f"📅 <b>Ngày:</b> {cls_date.strftime('%d/%m/%Y')} ({sched.start_time} - {sched.end_time})\n"
+                f"📍 <b>Phòng:</b> <code>{sched.room or 'Chưa rõ'}</code>"
+            )
+            undo_kb = {
+                "inline_keyboard": [[
+                    {"text": "✅ Đã đi học", "callback_data": f"attend_yes_{sched_id}_{cls_date.isoformat()}"},
+                    {"text": "↩️ Hoàn tác", "callback_data": f"attend_undo_{sched_id}_{cls_date.isoformat()}"},
+                ]]
+            }
+            edit_telegram_msg(token, chat_id, message_id, reply_text, reply_markup=undo_kb)
+            return {"ok": True}
+
         # Nút Hủy
         if data == "cancel_tx":
             answer_telegram_callback(token, cq_id, "Đã hủy bỏ.")
@@ -431,11 +497,17 @@ async def telegram_webhook(
             today = vn_today()
             weekday_vn = today.weekday() + 2
             day_names = {2: "Thứ 2", 3: "Thứ 3", 4: "Thứ 4", 5: "Thứ 5", 6: "Thứ 6", 7: "Thứ 7", 8: "Chủ Nhật"}
-            classes = db.query(SchoolClassSchedule).filter(
+            raw_classes = db.query(SchoolClassSchedule).filter(
                 SchoolClassSchedule.user_id == user_id if user_id else SchoolClassSchedule.user_id.is_(None),
-                SchoolClassSchedule.day_of_week == weekday_vn,
                 SchoolClassSchedule.is_active == True,
             ).order_by(SchoolClassSchedule.start_time.asc()).all()
+            classes = [c for c in raw_classes if is_class_scheduled_on_date(c, today)]
+
+            att_rows = db.query(SchoolClassAttendance).filter(
+                SchoolClassAttendance.user_id == user_id if user_id else SchoolClassAttendance.user_id.is_(None),
+                SchoolClassAttendance.class_date == today,
+            ).all()
+            att_map = {a.schedule_id: a for a in att_rows}
 
             plan = db.query(TetEarningPlan).filter(
                 TetEarningPlan.user_id == user_id if user_id else TetEarningPlan.user_id.is_(None)
@@ -452,7 +524,11 @@ async def telegram_webhook(
                 sc_name = getattr(classes[0], "school_name", None) or "Trường học"
                 lines.append(f"🎓 <b>Lịch học ({sc_name}):</b>")
                 for c in classes:
-                    lines.append(f"  • {c.start_time} - {c.end_time}: {c.course_name} (Phòng: {c.room or 'N/A'})")
+                    att = att_map.get(c.id)
+                    badge = "✅" if att and att.status == "attended" else ("🚫 Nghỉ" if att and att.status == "cancelled" else "⏳")
+                    eff_room = (att.override_room if att and att.override_room else c.room) or "N/A"
+                    eff_time = (att.override_time if att and att.override_time else f"{c.start_time} - {c.end_time}")
+                    lines.append(f"  {badge} <b>{eff_time}</b>: {c.course_name} (Phòng: {eff_room})")
             else:
                 lines.append("🎓 Hôm nay không có lịch học trường.")
 

@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   AlertCircle,
   ShieldCheck,
+  Pencil,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -110,19 +111,21 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'list' | 'manual' | 'paste'>('list')
 
-  // Form thêm môn học thủ công
-  const [schoolNameInput, setSchoolNameInput] = useState('Trường Đại Học')
+  // Form thêm / sửa môn học thủ công
+  const [editingCourseId, setEditingCourseId] = useState<number | null>(null)
+  const [schoolNameInput, setSchoolNameInput] = useState('Đại học Phenikaa')
   const [courseName, setCourseName] = useState('')
   const [courseCode, setCourseCode] = useState('')
   const [dayOfWeek, setDayOfWeek] = useState<number>(2)
   const [startTime, setStartTime] = useState('07:00')
-  const [endTime, setEndTime] = useState('09:15')
+  const [endTime, setEndTime] = useState('09:40')
   const [room, setRoom] = useState('')
   const [lecturer, setLecturer] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
 
-  // Form paste từ web
+  // Form paste từ web Phenikaa
   const [pasteText, setPasteText] = useState('')
+  const [replaceExistingOnPaste, setReplaceExistingOnPaste] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
 
   // Phenikaa 2-Tuần Auto-Sync state
@@ -190,6 +193,30 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
 
   if (!isOpen) return null
 
+  const resetManualForm = () => {
+    setEditingCourseId(null)
+    setCourseName('')
+    setCourseCode('')
+    setDayOfWeek(2)
+    setStartTime('07:00')
+    setEndTime('09:40')
+    setRoom('')
+    setLecturer('')
+  }
+
+  const startEditingCourse = (sc: SchoolScheduleItem) => {
+    setEditingCourseId(sc.id)
+    setSchoolNameInput(sc.school_name || 'Đại học Phenikaa')
+    setCourseName(sc.course_name)
+    setCourseCode(sc.course_code || '')
+    setDayOfWeek(sc.day_of_week)
+    setStartTime(sc.start_time)
+    setEndTime(sc.end_time)
+    setRoom(sc.room || '')
+    setLecturer(sc.lecturer || '')
+    setActiveTab('manual')
+  }
+
   const handleCreateManual = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!courseName.trim()) {
@@ -198,26 +225,29 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
     }
     setIsSubmitting(true)
     try {
-      await focusService.addSchoolScheduleItem({
+      const payload = {
         course_name: courseName.trim(),
-        school_name: schoolNameInput.trim() || undefined,
+        school_name: schoolNameInput.trim() || 'Đại học Phenikaa',
         course_code: courseCode.trim() || undefined,
         day_of_week: dayOfWeek,
         start_time: startTime,
         end_time: endTime,
         room: room.trim() || undefined,
         lecturer: lecturer.trim() || undefined,
-        semester: 'Học kỳ 1 (2026-2027)',
-      })
-      toast.success(`Đã thêm môn "${courseName}" vào thời khóa biểu!`)
-      setCourseName('')
-      setCourseCode('')
-      setRoom('')
-      setLecturer('')
+        semester: 'Học kỳ 2 (2026-2027)',
+      }
+      if (editingCourseId) {
+        await focusService.updateSchoolScheduleItem(editingCourseId, payload)
+        toast.success(`Đã cập nhật môn "${courseName}"!`)
+      } else {
+        await focusService.addSchoolScheduleItem(payload)
+        toast.success(`Đã thêm môn "${courseName}" vào thời khóa biểu!`)
+      }
+      resetManualForm()
       setActiveTab('list')
       onRefresh()
     } catch {
-      toast.error('Không thể thêm môn học. Vui lòng thử lại!')
+      toast.error('Không thể lưu môn học. Vui lòng thử lại!')
     } finally {
       setIsSubmitting(false)
     }
@@ -255,64 +285,18 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
     }
     setIsImporting(true)
     try {
-      const lines = pasteText.split('\n').map((l) => l.trim()).filter(Boolean)
-      const parsedItems: Partial<SchoolScheduleItem>[] = []
-
-      for (const line of lines) {
-        let dow = 2
-        if (/thứ\s*3/i.test(line) || /t3/i.test(line)) dow = 3
-        else if (/thứ\s*4/i.test(line) || /t4/i.test(line)) dow = 4
-        else if (/thứ\s*5/i.test(line) || /t5/i.test(line)) dow = 5
-        else if (/thứ\s*6/i.test(line) || /t6/i.test(line)) dow = 6
-        else if (/thứ\s*7/i.test(line) || /t7/i.test(line)) dow = 7
-        else if (/chủ\s*nhật|cn/i.test(line)) dow = 8
-
-        const timeMatch = line.match(/(\d{1,2}:\d{2})\s*(?:-|đến)\s*(\d{1,2}:\d{2})/)
-        const start = timeMatch ? timeMatch[1] : '07:00'
-        const end = timeMatch ? timeMatch[2] : '09:15'
-
-        const roomMatch = line.match(/([A-Z]\d+[-_]\d+)/i)
-        const parsedRoom = roomMatch ? roomMatch[1].toUpperCase() : 'Giảng đường'
-
-        const cleanName = line
-          .replace(/thứ\s*\d|chủ\s*nhật/gi, '')
-          .replace(/\d{1,2}:\d{2}\s*(?:-|đến)\s*\d{1,2}:\d{2}/g, '')
-          .replace(/[A-Z]\d+[-_]\d+/gi, '')
-          .replace(/[,\-|]/g, ' ')
-          .trim()
-
-        if (cleanName.length > 3) {
-          parsedItems.push({
-            course_name: cleanName.slice(0, 80),
-            school_name: schoolNameInput.trim() || undefined,
-            day_of_week: dow,
-            start_time: start,
-            end_time: end,
-            room: parsedRoom,
-            semester: 'Học kỳ 1 (2026-2027)',
-          })
-        }
-      }
-
-      if (parsedItems.length === 0) {
-        parsedItems.push({
-          course_name: pasteText.slice(0, 100),
-          school_name: schoolNameInput.trim() || undefined,
-          day_of_week: 2,
-          start_time: '07:00',
-          end_time: '09:15',
-          room: 'A7-302',
-          semester: 'Học kỳ 1 (2026-2027)',
-        })
-      }
-
-      await focusService.batchImportSchoolSchedule(parsedItems)
-      toast.success(`Đã nhận diện và thêm ${parsedItems.length} môn học vào lịch!`)
+      const res = await focusService.importPhenikaaTimetableText({
+        raw_text: pasteText,
+        replace_existing: replaceExistingOnPaste,
+        school_name: schoolNameInput.trim() || 'Đại học Phenikaa',
+        semester: 'Học kỳ 2 (2026-2027)',
+      })
+      toast.success(res.message || `Đã nhận diện và đồng bộ ${res.parsed_count} môn học!`)
       setPasteText('')
       onRefresh()
       setActiveTab('list')
-    } catch {
-      toast.error('Lỗi khi phân tích thời khóa biểu!')
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Lỗi khi phân tích thời khóa biểu Phenikaa!')
     } finally {
       setIsImporting(false)
     }
@@ -435,14 +419,17 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
             Danh sách môn học ({schedules.length})
           </button>
           <button
-            onClick={() => setActiveTab('manual')}
+            onClick={() => {
+              resetManualForm()
+              setActiveTab('manual')
+            }}
             className={`py-3 px-4 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 ${
               activeTab === 'manual'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400 dark:border-blue-400'
                 : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
             }`}
           >
-            <Plus className="w-4 h-4" /> Thêm môn mới
+            <Plus className="w-4 h-4" /> {editingCourseId ? 'Sửa môn học' : 'Thêm môn mới'}
           </button>
           <button
             onClick={() => setActiveTab('paste')}
@@ -527,13 +514,22 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
                           )}
                         </div>
                       </div>
-                      <button
-                        onClick={() => handleDeleteItem(sc.id, sc.course_name)}
-                        className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
-                        title="Xóa môn này"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={() => startEditingCourse(sc)}
+                          className="p-2 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 rounded-lg hover:bg-blue-50 dark:hover:bg-blue-950/30 transition-colors"
+                          title="Sửa môn này"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={() => handleDeleteItem(sc.id, sc.course_name)}
+                          className="p-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+                          title="Xóa môn này"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -669,7 +665,8 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
                   disabled={isSubmitting}
                   className="px-5 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm transition-all flex items-center gap-1.5"
                 >
-                  <Plus className="w-4 h-4" /> {isSubmitting ? 'Đang lưu...' : 'Thêm Môn'}
+                  <Plus className="w-4 h-4" />{' '}
+                  {isSubmitting ? 'Đang lưu...' : editingCourseId ? 'Lưu Thay Đổi' : 'Thêm Môn'}
                 </button>
               </div>
             </form>
@@ -677,18 +674,26 @@ export const ImportSchoolScheduleModal: React.FC<Props> = ({
 
           {activeTab === 'paste' && (
             <div className="space-y-3">
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Truy cập cổng <b>qldtbeta.phenikaa-uni.edu.vn</b>, bôi đen copy toàn bộ bảng thời
-                khóa biểu và dán vào ô dưới đây. Hệ thống sẽ tự động bóc tách tên môn, phòng học và
-                giờ học:
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Truy cập cổng đào tạo Phenikaa (<b>portal.phenikaa-uni.edu.vn</b>), copy danh sách hoặc
+                bảng Thời Khóa Biểu và dán vào ô dưới đây. Hệ thống tự động nhận diện <b>Mã môn, Thứ, Tiết chuẩn Phenikaa (Tiết 1–15) hoặc Giờ, Phòng học, Giảng viên</b>:
               </p>
               <textarea
                 rows={6}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder="Ví dụ dán vào:&#10;Thứ 2: Lập trình Web Nâng Cao 07:00 - 09:15 Phòng A7-302&#10;Thứ 4: Kiến Trúc Phần Mềm 07:00 - 09:15 Phòng A9-405"
+                placeholder="Ví dụ dán trực tiếp từng dòng:&#10;CSE702031 | Lập trình phân tích dữ liệu với python (LT) | Thứ 2 | Tiết 10-12 | A4-203 | GV: Thầy Bùi Anh Tuấn&#10;CSE702049 | Quản trị dự án CNTT | Thứ 5 | 07:00 - 09:40 | A4-502 (TH)"
                 className="w-full p-3 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono"
               />
+              <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={replaceExistingOnPaste}
+                  onChange={(e) => setReplaceExistingOnPaste(e.target.checked)}
+                  className="w-4 h-4 accent-blue-600 rounded"
+                />
+                <span>Thay thế toàn bộ lịch cũ bằng lịch vừa dán (khuyên dùng nếu lịch bị lệch nhiều)</span>
+              </label>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"

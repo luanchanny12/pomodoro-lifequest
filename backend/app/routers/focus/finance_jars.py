@@ -14,6 +14,7 @@ from app.models import (
     JarTransaction,
     TetEarningPlan,
     SchoolClassSchedule,
+    SchoolClassAttendance,
 )
 from app.schemas import (
     FinancialJarCreate,
@@ -32,7 +33,12 @@ from app.schemas import (
     TetEarningPlanUpdate,
     TetEarningPlanResponse,
     SchoolScheduleItemCreate,
+    SchoolScheduleItemUpdate,
     SchoolScheduleItemResponse,
+    SchoolAttendanceToggleRequest,
+    SchoolAttendanceItemResponse,
+    SchoolAttendanceSummaryResponse,
+    SchoolPasteImportRequest,
     DualCoachAdviceResponse,
     PhenikaaSyncStatusResponse,
     PhenikaaSyncConfigRequest,
@@ -1345,7 +1351,29 @@ def get_dual_coach_advice(
     )
 
 
-# --- 5. SCHOOL SCHEDULE CRUD & BATCH IMPORT ---
+# --- 5. SCHOOL SCHEDULE CRUD, BATCH IMPORT & ATTENDANCE ---
+
+def _format_school_schedule_response(c: SchoolClassSchedule) -> SchoolScheduleItemResponse:
+    return SchoolScheduleItemResponse(
+        id=c.id,
+        school_name=getattr(c, "school_name", None) or "Đại học Phenikaa",
+        course_code=c.course_code,
+        course_name=c.course_name,
+        day_of_week=c.day_of_week,
+        day_name=DAY_NAME_MAP.get(c.day_of_week, f"Thứ {c.day_of_week}"),
+        start_period=getattr(c, "start_period", None),
+        end_period=getattr(c, "end_period", None),
+        start_time=c.start_time,
+        end_time=c.end_time,
+        room=c.room,
+        lecturer=c.lecturer,
+        semester=c.semester,
+        class_format=getattr(c, "class_format", None),
+        start_date=getattr(c, "start_date", None),
+        end_date=getattr(c, "end_date", None),
+        is_active=bool(c.is_active),
+    )
+
 
 @router.get("/school-schedule", response_model=List[SchoolScheduleItemResponse])
 def get_school_schedules(
@@ -1384,23 +1412,7 @@ def get_school_schedules(
             ).all()
 
         if classes:
-            return [
-                SchoolScheduleItemResponse(
-                    id=c.id,
-                    school_name=getattr(c, "school_name", None) or "Đại học Phenikaa",
-                    course_code=c.course_code,
-                    course_name=c.course_name,
-                    day_of_week=c.day_of_week,
-                    day_name=DAY_NAME_MAP.get(c.day_of_week, f"Thứ {c.day_of_week}"),
-                    start_time=c.start_time,
-                    end_time=c.end_time,
-                    room=c.room,
-                    lecturer=c.lecturer,
-                    semester=c.semester,
-                    is_active=bool(c.is_active),
-                )
-                for c in classes
-            ]
+            return [_format_school_schedule_response(c) for c in classes]
     except Exception as e:
         logger.warning(f"Error querying school schedule: {e}, falling back to default Phenikaa courses")
 
@@ -1448,7 +1460,7 @@ def add_school_schedule_item(
 
     c = SchoolClassSchedule(
         user_id=user_id,
-        school_name=payload.school_name or "Trường Đại Học",
+        school_name=payload.school_name or "Đại học Phenikaa",
         course_code=payload.course_code,
         course_name=clean_course_name,
         day_of_week=payload.day_of_week,
@@ -1459,26 +1471,52 @@ def add_school_schedule_item(
         room=payload.room,
         lecturer=payload.lecturer,
         semester=payload.semester,
+        class_format=payload.class_format,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
         is_active=True,
     )
     db.add(c)
     db.commit()
     db.refresh(c)
 
-    return SchoolScheduleItemResponse(
-        id=c.id,
-        school_name=c.school_name or "Trường Đại Học",
-        course_code=c.course_code,
-        course_name=c.course_name,
-        day_of_week=c.day_of_week,
-        day_name=DAY_NAME_MAP.get(c.day_of_week, f"Thứ {c.day_of_week}"),
-        start_time=c.start_time,
-        end_time=c.end_time,
-        room=c.room,
-        lecturer=c.lecturer,
-        semester=c.semester,
-        is_active=bool(c.is_active),
-    )
+    return _format_school_schedule_response(c)
+
+
+@router.put("/school-schedule/{item_id}", response_model=SchoolScheduleItemResponse)
+def update_school_schedule_item(
+    item_id: int,
+    payload: SchoolScheduleItemUpdate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Cập nhật thông tin một môn học (giờ, phòng, giảng viên, khung ngày học)."""
+    item = db.query(SchoolClassSchedule).filter(SchoolClassSchedule.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Không tìm thấy môn học!")
+    _verify_resource_ownership(item, user)
+
+    updates = payload.model_dump(exclude_unset=True)
+    if "course_name" in updates and updates["course_name"] is not None:
+        clean_name = updates["course_name"].strip()
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="Tên môn học không được để trống!")
+        updates["course_name"] = clean_name
+    if "day_of_week" in updates and updates["day_of_week"] is not None:
+        if updates["day_of_week"] < 2 or updates["day_of_week"] > 8:
+            raise HTTPException(status_code=400, detail="Thứ trong tuần phải từ 2 đến 8!")
+
+    new_start = updates.get("start_time", item.start_time)
+    new_end = updates.get("end_time", item.end_time)
+    if new_start and new_end and new_start >= new_end:
+        raise HTTPException(status_code=400, detail="Giờ bắt đầu học phải sớm hơn giờ kết thúc!")
+
+    for field, val in updates.items():
+        setattr(item, field, val)
+
+    db.commit()
+    db.refresh(item)
+    return _format_school_schedule_response(item)
 
 
 @router.delete("/school-schedule/{item_id}")
@@ -1512,7 +1550,7 @@ def batch_import_school_schedule(
     for it in items:
         c = SchoolClassSchedule(
             user_id=user_id,
-            school_name=it.school_name or "Trường Đại Học",
+            school_name=it.school_name or "Đại học Phenikaa",
             course_code=it.course_code,
             course_name=it.course_name.strip(),
             day_of_week=it.day_of_week,
@@ -1523,6 +1561,9 @@ def batch_import_school_schedule(
             room=it.room,
             lecturer=it.lecturer,
             semester=it.semester,
+            class_format=it.class_format,
+            start_date=it.start_date,
+            end_date=it.end_date,
             is_active=True,
         )
         db.add(c)
@@ -1530,6 +1571,201 @@ def batch_import_school_schedule(
 
     db.commit()
     return {"status": "success", "imported_count": created_count, "message": f"Đã import thành công {created_count} môn học."}
+
+
+@router.post("/school-schedule/import-phenikaa-text")
+def import_phenikaa_timetable_from_text(
+    payload: SchoolPasteImportRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Phân tích & đồng bộ thời khóa biểu dán trực tiếp từ Cổng Đào Tạo Phenikaa."""
+    from app.services.phenikaa_sync import parse_phenikaa_timetable_text, diff_and_update_schedule
+
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+
+    parsed = parse_phenikaa_timetable_text(
+        payload.raw_text,
+        school_name=payload.school_name or "Đại học Phenikaa",
+        semester=payload.semester or "Học kỳ 2 (2026-2027)",
+    )
+    if not parsed:
+        raise HTTPException(
+            status_code=400,
+            detail="Không nhận diện được dòng lịch học nào! Hãy dán kèm Thứ (VD: Thứ 2, T4) và khung tiết/giờ (VD: Tiết 1-3 hoặc 07:00 - 09:40).",
+        )
+
+    if payload.replace_existing:
+        del_q = db.query(SchoolClassSchedule)
+        if user_id:
+            del_q = del_q.filter(SchoolClassSchedule.user_id == user_id)
+        else:
+            del_q = del_q.filter(SchoolClassSchedule.user_id.is_(None))
+        del_q.delete(synchronize_session=False)
+        db.commit()
+
+    changes = diff_and_update_schedule(db, user_id, parsed)
+    return {
+        "status": "success",
+        "parsed_count": len(parsed),
+        "changes": changes,
+        "message": f"Đã nhận diện và đồng bộ {len(parsed)} môn học từ dữ liệu Phenikaa!",
+    }
+
+
+@router.get("/school-attendance", response_model=SchoolAttendanceSummaryResponse)
+def get_school_attendance(
+    start_date: Optional[datetime.date] = None,
+    end_date: Optional[datetime.date] = None,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Lấy trạng thái điểm danh và thống kê chuyên cần trong khoảng ngày."""
+    from app.services.phenikaa_sync import is_class_scheduled_on_date
+
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+
+    today = vn_today()
+    monday = today - datetime.timedelta(days=today.weekday())
+    s_date = start_date or monday
+    e_date = end_date or (monday + datetime.timedelta(days=6))
+
+    att_q = db.query(SchoolClassAttendance).filter(
+        SchoolClassAttendance.class_date >= s_date,
+        SchoolClassAttendance.class_date <= e_date,
+    )
+    sched_q = db.query(SchoolClassSchedule).filter(SchoolClassSchedule.is_active == True)
+    if user_id:
+        att_q = att_q.filter(SchoolClassAttendance.user_id == user_id)
+        sched_q = sched_q.filter(SchoolClassSchedule.user_id == user_id)
+    else:
+        att_q = att_q.filter(SchoolClassAttendance.user_id.is_(None))
+        sched_q = sched_q.filter(SchoolClassSchedule.user_id.is_(None))
+
+    records = att_q.order_by(SchoolClassAttendance.class_date.asc()).all()
+    schedules = sched_q.all()
+    record_map = {(r.schedule_id, r.class_date): r for r in records}
+
+    semester_start_date = datetime.date(2026, 11, 30)
+    total_scheduled = 0
+    attended_count = 0
+    absent_count = 0
+    cancelled_count = 0
+
+    curr_d = s_date
+    while curr_d <= e_date:
+        for sc in schedules:
+            if getattr(sc, "start_date", None) is None and curr_d < semester_start_date:
+                continue
+            if not is_class_scheduled_on_date(sc, curr_d):
+                continue
+            rec = record_map.get((sc.id, curr_d))
+            st = rec.status if rec else "pending"
+            if st == "cancelled":
+                cancelled_count += 1
+                continue
+            total_scheduled += 1
+            if st == "attended":
+                attended_count += 1
+            elif st == "absent":
+                absent_count += 1
+        curr_d += datetime.timedelta(days=1)
+
+    rate = round((attended_count / total_scheduled) * 100, 1) if total_scheduled > 0 else 0.0
+    return SchoolAttendanceSummaryResponse(
+        start_date=s_date,
+        end_date=e_date,
+        items=[
+            SchoolAttendanceItemResponse(
+                id=r.id,
+                schedule_id=r.schedule_id,
+                class_date=r.class_date,
+                status=r.status or "pending",
+                checked_in_at=r.checked_in_at,
+                override_room=r.override_room,
+                override_time=r.override_time,
+                note=r.note,
+            )
+            for r in records
+        ],
+        attended_count=attended_count,
+        absent_count=absent_count,
+        cancelled_count=cancelled_count,
+        total_scheduled=total_scheduled,
+        attendance_rate=rate,
+    )
+
+
+@router.post("/school-attendance/toggle", response_model=SchoolAttendanceItemResponse)
+def toggle_school_attendance(
+    payload: SchoolAttendanceToggleRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Tick / cập nhật trạng thái điểm danh hoặc đổi phòng, nghỉ học cho 1 buổi cụ thể."""
+    sched = db.query(SchoolClassSchedule).filter(SchoolClassSchedule.id == payload.schedule_id).first()
+    if not sched:
+        raise HTTPException(status_code=404, detail="Không tìm thấy môn học trong thời khóa biểu!")
+    _verify_resource_ownership(sched, user)
+
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+
+    att_q = db.query(SchoolClassAttendance).filter(
+        SchoolClassAttendance.schedule_id == payload.schedule_id,
+        SchoolClassAttendance.class_date == payload.class_date,
+    )
+    if user_id:
+        att_q = att_q.filter(SchoolClassAttendance.user_id == user_id)
+    else:
+        att_q = att_q.filter(SchoolClassAttendance.user_id.is_(None))
+    record = att_q.first()
+
+    valid_statuses = {"pending", "attended", "absent", "cancelled"}
+    if payload.status is not None and payload.status not in valid_statuses:
+        raise HTTPException(status_code=400, detail="Trạng thái điểm danh không hợp lệ!")
+
+    if not record:
+        new_status = payload.status or "attended"
+        record = SchoolClassAttendance(
+            user_id=user_id,
+            schedule_id=payload.schedule_id,
+            class_date=payload.class_date,
+            status=new_status,
+            checked_in_at=vn_now() if new_status == "attended" else None,
+            override_room=payload.override_room,
+            override_time=payload.override_time,
+            note=payload.note,
+        )
+        db.add(record)
+    else:
+        if payload.status is None:
+            new_status = "pending" if record.status == "attended" else "attended"
+        else:
+            new_status = payload.status
+        record.status = new_status
+        record.checked_in_at = vn_now() if new_status == "attended" else None
+        if payload.override_room is not None:
+            record.override_room = payload.override_room.strip() or None
+        if payload.override_time is not None:
+            record.override_time = payload.override_time.strip() or None
+        if payload.note is not None:
+            record.note = payload.note.strip() or None
+
+    db.commit()
+    db.refresh(record)
+    return SchoolAttendanceItemResponse(
+        id=record.id,
+        schedule_id=record.schedule_id,
+        class_date=record.class_date,
+        status=record.status,
+        checked_in_at=record.checked_in_at,
+        override_room=record.override_room,
+        override_time=record.override_time,
+        note=record.note,
+    )
 
 
 # --- 6. PHENIKAA 2-WEEK AUTO SYNC ENDPOINTS ---

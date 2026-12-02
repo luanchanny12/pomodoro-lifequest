@@ -13,10 +13,11 @@ import pytest
 import app.models
 import app.models_auth
 import app.models_squad
-from app.database import Base, engine
+from app.database import Base, engine, ensure_schema_columns
 
 @pytest.fixture(scope="session", autouse=True)
 def initialize_test_database():
-    """Khởi tạo toàn bộ schema bảng trên database SQLite cô lập (test_isolated.db)."""
+    """Khởi tạo toàn bộ schema bảng và bổ sung cột mới trên SQLite cô lập (test_isolated.db)."""
     Base.metadata.create_all(bind=engine)
+    ensure_schema_columns(engine)
     yield

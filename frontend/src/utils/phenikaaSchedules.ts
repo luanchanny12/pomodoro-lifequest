@@ -1,16 +1,45 @@
 export interface SchoolScheduleItem {
   id: number
   school_name?: string
-  course_code?: string
+  course_code?: string | null
   course_name: string
   day_of_week: number
   day_name: string
+  start_period?: number | null
+  end_period?: number | null
   start_time: string
   end_time: string
-  room?: string
-  lecturer?: string
-  semester?: string
+  room?: string | null
+  lecturer?: string | null
+  semester?: string | null
+  class_format?: string | null
+  start_date?: string | null
+  end_date?: string | null
   is_active: boolean
+}
+
+export type SchoolAttendanceStatus = 'pending' | 'attended' | 'absent' | 'cancelled'
+
+export interface SchoolAttendanceItem {
+  id: number
+  schedule_id: number
+  class_date: string
+  status: SchoolAttendanceStatus
+  checked_in_at?: string | null
+  override_room?: string | null
+  override_time?: string | null
+  note?: string | null
+}
+
+export interface SchoolAttendanceSummary {
+  start_date: string
+  end_date: string
+  items: SchoolAttendanceItem[]
+  attended_count: number
+  absent_count: number
+  cancelled_count: number
+  total_scheduled: number
+  attendance_rate: number
 }
 
 export const OFFICIAL_PHENIKAA_K17_SCHEDULE: SchoolScheduleItem[] = [

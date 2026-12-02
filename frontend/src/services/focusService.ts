@@ -410,12 +410,18 @@ import {
   DEFAULT_FINANCIAL_JARS,
   DEFAULT_TET_PLAN,
   type SchoolScheduleItem,
+  type SchoolAttendanceItem,
+  type SchoolAttendanceSummary,
+  type SchoolAttendanceStatus,
 } from '@/utils/phenikaaSchedules'
 export {
   OFFICIAL_PHENIKAA_K17_SCHEDULE,
   DEFAULT_FINANCIAL_JARS,
   DEFAULT_TET_PLAN,
   type SchoolScheduleItem,
+  type SchoolAttendanceItem,
+  type SchoolAttendanceSummary,
+  type SchoolAttendanceStatus,
 }
 
 export interface PhenikaaSyncStatus {
@@ -1349,6 +1355,14 @@ export const focusService = {
     return res.data
   },
 
+  updateSchoolScheduleItem: async (
+    id: number,
+    data: Partial<SchoolScheduleItem>
+  ): Promise<SchoolScheduleItem> => {
+    const res = await api.put(`/finance/school-schedule/${id}`, data)
+    return res.data
+  },
+
   deleteSchoolScheduleItem: async (id: number): Promise<{ status: string; message: string }> => {
     const res = await api.delete(`/finance/school-schedule/${id}`)
     return res.data
@@ -1358,6 +1372,39 @@ export const focusService = {
     items: Partial<SchoolScheduleItem>[]
   ): Promise<{ status: string; imported_count: number; message: string }> => {
     const res = await api.post('/finance/school-schedule/batch-import', items)
+    return res.data
+  },
+
+  importPhenikaaTimetableText: async (payload: {
+    raw_text: string
+    replace_existing?: boolean
+    school_name?: string
+    semester?: string
+  }): Promise<{ status: string; parsed_count: number; changes: string[]; message: string }> => {
+    const res = await api.post('/finance/school-schedule/import-phenikaa-text', payload)
+    return res.data
+  },
+
+  getSchoolAttendance: async (
+    startDate?: string,
+    endDate?: string
+  ): Promise<SchoolAttendanceSummary> => {
+    const params: Record<string, string> = {}
+    if (startDate) params.start_date = startDate
+    if (endDate) params.end_date = endDate
+    const res = await api.get('/finance/school-attendance', { params })
+    return res.data
+  },
+
+  toggleSchoolAttendance: async (payload: {
+    schedule_id: number
+    class_date: string
+    status?: SchoolAttendanceStatus
+    override_room?: string
+    override_time?: string
+    note?: string
+  }): Promise<SchoolAttendanceItem> => {
+    const res = await api.post('/finance/school-attendance/toggle', payload)
     return res.data
   },
 

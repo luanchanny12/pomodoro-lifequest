@@ -1,7 +1,8 @@
 import json
+import re
 import datetime
-from datetime import timedelta
-from typing import Optional, List, Dict, Any
+from datetime import timedelta, date
+from typing import Optional, List, Dict, Any, Tuple
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -11,80 +12,282 @@ from app.models import (
     NotificationSetting,
 )
 from app.routers.focus.common import vn_today, vn_now
-from app.routers.focus.telegram_chat import send_telegram_interactive_msg
 
 DEFAULT_PHENIKAA_COURSES = [
     {
         "course_name": "Lập trình phân tích dữ liệu với python (Lý thuyết)",
         "course_code": "CSE702031",
         "day_of_week": 2,
+        "start_period": 10,
+        "end_period": 12,
         "start_time": "15:35",
         "end_time": "18:15",
         "room": "A4-203",
         "lecturer": "Thầy Bùi Anh Tuấn",
+        "class_format": "Lý thuyết",
         "semester": "Học kỳ 2 (2026-2027)",
     },
     {
         "course_name": "Lập trình phân tích dữ liệu với python (Thực hành)",
         "course_code": "CSE702031-TH",
         "day_of_week": 4,
+        "start_period": 4,
+        "end_period": 6,
         "start_time": "09:50",
         "end_time": "12:30",
         "room": "A6-201.202 (PC)",
         "lecturer": "Thầy Bùi Anh Tuấn",
+        "class_format": "Thực hành",
         "semester": "Học kỳ 2 (2026-2027)",
     },
     {
         "course_name": "Trực quan hoá dữ liệu (Lý thuyết)",
         "course_code": "CSE702060",
         "day_of_week": 4,
+        "start_period": 10,
+        "end_period": 12,
         "start_time": "15:35",
         "end_time": "18:15",
         "room": "A8-201",
         "lecturer": "Thầy Đào Thiện Thành",
+        "class_format": "Lý thuyết",
         "semester": "Học kỳ 2 (2026-2027)",
     },
     {
         "course_name": "Quản trị dự án CNTT (Lý thuyết)",
         "course_code": "CSE702049",
         "day_of_week": 5,
+        "start_period": 1,
+        "end_period": 3,
         "start_time": "07:00",
         "end_time": "09:40",
         "room": "A4-502 (TH)",
         "lecturer": "Thầy Nguyễn Văn Hùng",
+        "class_format": "Lý thuyết",
         "semester": "Học kỳ 2 (2026-2027)",
     },
     {
         "course_name": "Quản trị dự án CNTT (E-learning)",
         "course_code": "CSE702049-EL",
         "day_of_week": 5,
+        "start_period": 13,
+        "end_period": 15,
         "start_time": "18:00",
         "end_time": "20:30",
         "room": "ONLINE-Elearning",
         "lecturer": "Coursera / Elearning",
+        "class_format": "E-learning",
         "semester": "Học kỳ 2 (2026-2027)",
     },
     {
         "course_name": "Phân tích nghiệp vụ kinh doanh (Lý thuyết)",
         "course_code": "CSE702046",
         "day_of_week": 6,
+        "start_period": 7,
+        "end_period": 9,
         "start_time": "12:45",
         "end_time": "15:25",
         "room": "A2-609.610",
         "lecturer": "Thầy Nguyễn Hoàng Anh",
+        "class_format": "Lý thuyết",
         "semester": "Học kỳ 2 (2026-2027)",
     },
     {
         "course_name": "Trực quan hoá dữ liệu (Thực hành)",
         "course_code": "CSE702060-TH",
         "day_of_week": 6,
+        "start_period": 10,
+        "end_period": 12,
         "start_time": "15:35",
         "end_time": "18:15",
         "room": "A6-305 (PC)",
         "lecturer": "Thầy Đào Thiện Thành",
+        "class_format": "Thực hành",
         "semester": "Học kỳ 2 (2026-2027)",
     },
 ]
+
+# Khung giờ chuẩn theo tiết của Đại học Phenikaa
+PHENIKAA_PERIOD_TIMES: Dict[int, Tuple[str, str]] = {
+    1: ("07:00", "07:50"),
+    2: ("07:55", "08:45"),
+    3: ("08:50", "09:40"),
+    4: ("09:50", "10:40"),
+    5: ("10:45", "11:35"),
+    6: ("11:40", "12:30"),
+    7: ("12:45", "13:35"),
+    8: ("13:40", "14:30"),
+    9: ("14:35", "15:25"),
+    10: ("15:35", "16:25"),
+    11: ("16:30", "17:20"),
+    12: ("17:25", "18:15"),
+    13: ("18:15", "19:05"),
+    14: ("19:10", "20:00"),
+    15: ("20:05", "20:55"),
+}
+
+
+def resolve_period_time_range(start_p: int, end_p: int) -> Tuple[str, str]:
+    """Quy đổi tiết bắt đầu - tiết kết thúc chuẩn Phenikaa sang khung giờ HH:MM."""
+    s_time = PHENIKAA_PERIOD_TIMES.get(start_p, ("07:00", "07:50"))[0]
+    e_time = PHENIKAA_PERIOD_TIMES.get(end_p, PHENIKAA_PERIOD_TIMES.get(start_p, ("07:00", "09:40")))[1]
+    return s_time, e_time
+
+
+def is_class_scheduled_on_date(sc: SchoolClassSchedule, target_date: date) -> bool:
+    """Kiểm tra môn học có lịch vào ngày target_date hay không (đúng thứ và nằm trong khung ngày học)."""
+    if not getattr(sc, "is_active", True):
+        return False
+    dow = target_date.weekday() + 2
+    if sc.day_of_week != dow:
+        return False
+    s_date = getattr(sc, "start_date", None)
+    e_date = getattr(sc, "end_date", None)
+    if s_date and target_date < s_date:
+        return False
+    if e_date and target_date > e_date:
+        return False
+    return True
+
+
+def _parse_vn_date(raw: str) -> Optional[date]:
+    try:
+        d, m, y = [int(x) for x in raw.strip().split("/")]
+        return date(y, m, d)
+    except Exception:
+        return None
+
+
+def parse_phenikaa_timetable_text(
+    raw_text: str,
+    school_name: str = "Đại học Phenikaa",
+    semester: str = "Học kỳ 2 (2026-2027)",
+) -> List[Dict[str, Any]]:
+    """
+    Nhận diện thời khóa biểu dán trực tiếp từ Cổng Đào Tạo Phenikaa hoặc danh sách gõ tay.
+    Hỗ trợ nhận diện mã môn (VD: CSE702031), Thứ (Thứ 2..CN / T2..T7),
+    Tiết (Tiết 1-3, 10->12), Giờ (07:00 - 09:40), Phòng (A4-203, A6-201.202 (PC), ONLINE),
+    Giảng viên và khoảng ngày học (dd/mm/yyyy - dd/mm/yyyy).
+    """
+    lines = [re.sub(r"\s+", " ", line.replace("\t", " | ")).strip() for line in (raw_text or "").splitlines()]
+    lines = [l for l in lines if l and len(l) >= 4]
+    parsed: List[Dict[str, Any]] = []
+
+    for line in lines:
+        # Bỏ qua dòng tiêu đề bảng
+        low = line.lower()
+        if any(hdr in low for hdr in ("mã học phần", "tên học phần", "thứ | tiết", "stt | mã")):
+            continue
+
+        # 1. Thứ trong tuần
+        dow = None
+        dow_match = re.search(r"(?:thứ|thu)\s*([2-7])|\b[tT]([2-7])\b|(chủ\s*nhật|\bcn\b)", line, re.IGNORECASE)
+        if dow_match:
+            if dow_match.group(1):
+                dow = int(dow_match.group(1))
+            elif dow_match.group(2):
+                dow = int(dow_match.group(2))
+            else:
+                dow = 8
+        if dow is None:
+            continue
+
+        # 2. Tiết hoặc khung giờ
+        start_p: Optional[int] = None
+        end_p: Optional[int] = None
+        start_t = "07:00"
+        end_t = "09:40"
+
+        period_match = re.search(r"(?:tiết|tiet)\s*(\d{1,2})\s*(?:-|–|->|đến)\s*(\d{1,2})", line, re.IGNORECASE)
+        time_match = re.search(r"(\d{1,2}:\d{2})\s*(?:-|–|->|đến)\s*(\d{1,2}:\d{2})", line)
+        if period_match:
+            start_p = int(period_match.group(1))
+            end_p = int(period_match.group(2))
+            start_t, end_t = resolve_period_time_range(start_p, end_p)
+        if time_match:
+            sh, sm = [int(x) for x in time_match.group(1).split(":")]
+            eh, em = [int(x) for x in time_match.group(2).split(":")]
+            start_t = f"{sh:02d}:{sm:02d}"
+            end_t = f"{eh:02d}:{em:02d}"
+
+        # 3. Mã môn học (VD: CSE702031, FFL702008-TH)
+        code_match = re.search(r"\b([A-Z]{2,5}\d{5,8}(?:-[A-Z]{1,4})?)\b", line)
+        course_code = code_match.group(1) if code_match else None
+
+        # 4. Phòng học (VD: A4-203, A6-201.202 (PC), ONLINE-Elearning)
+        room = None
+        room_match = re.search(
+            r"(ONLINE[-_\s]?[A-Za-z0-9]*|[A-Z]\d{1,2}[-–][0-9]+(?:\.[0-9]+)?(?:\s*\([^)]+\))?)",
+            line,
+            re.IGNORECASE,
+        )
+        if room_match:
+            room = room_match.group(1).strip()
+
+        # 5. Khoảng ngày học (dd/mm/yyyy - dd/mm/yyyy)
+        s_date: Optional[date] = None
+        e_date: Optional[date] = None
+        date_range_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})\s*(?:-|–|->|đến)\s*(\d{1,2}/\d{1,2}/\d{4})", line)
+        if date_range_match:
+            s_date = _parse_vn_date(date_range_match.group(1))
+            e_date = _parse_vn_date(date_range_match.group(2))
+
+        # 6. Giảng viên
+        lecturer = None
+        lec_match = re.search(r"(?:GV|Giảng viên|Thầy|Cô)\s*:?\s*([^|\n,;]+)", line, re.IGNORECASE)
+        if lec_match:
+            raw_lec = lec_match.group(0).strip()
+            lecturer = re.sub(r"^(?:GV|Giảng viên)\s*:?\s*", "", raw_lec, flags=re.IGNORECASE).strip()
+
+        # 7. Hình thức học
+        class_format = None
+        if "e-learning" in low or "elearning" in low or "online" in low:
+            class_format = "E-learning"
+        elif "thực hành" in low or "(th)" in low or (course_code and course_code.endswith("-TH")):
+            class_format = "Thực hành"
+        elif "lý thuyết" in low or "(lt)" in low:
+            class_format = "Lý thuyết"
+
+        # 8. Tên môn học sạch
+        clean_name = line
+        for pattern in [
+            r"(?:thứ|thu)\s*[2-7]|\b[tT][2-7]\b|chủ\s*nhật|\bcn\b",
+            r"(?:tiết|tiet)\s*\d{1,2}\s*(?:-|–|->|đến)\s*\d{1,2}",
+            r"\d{1,2}:\d{2}\s*(?:-|–|->|đến)\s*\d{1,2}:\d{2}",
+            r"\d{1,2}/\d{1,2}/\d{4}\s*(?:-|–|->|đến)\s*\d{1,2}/\d{1,2}/\d{4}",
+            r"(?:GV|Giảng viên)\s*:?\s*[^|\n]+",
+        ]:
+            clean_name = re.sub(pattern, " ", clean_name, flags=re.IGNORECASE)
+        if course_code:
+            clean_name = clean_name.replace(course_code, " ")
+        if room:
+            clean_name = clean_name.replace(room, " ")
+        clean_name = re.sub(r"^[|\-–:.,\s\d]+", "", clean_name)
+        clean_name = re.sub(r"\s*[|]+\s*", " ", clean_name)
+        clean_name = re.sub(r"\s+", " ", clean_name).strip(" -–|,:")
+        if not clean_name and course_code:
+            clean_name = course_code
+        if not clean_name:
+            continue
+
+        parsed.append({
+            "school_name": school_name,
+            "course_code": course_code,
+            "course_name": clean_name[:180],
+            "day_of_week": dow,
+            "start_period": start_p,
+            "end_period": end_p,
+            "start_time": start_t,
+            "end_time": end_t,
+            "room": room or "Chưa rõ phòng",
+            "lecturer": lecturer,
+            "class_format": class_format,
+            "start_date": s_date,
+            "end_date": e_date,
+            "semester": semester,
+        })
+
+    return parsed
 
 
 def get_or_create_sync_setting(db: Session, user_id: Optional[int]) -> PhenikaaSyncSetting:
@@ -170,28 +373,39 @@ def diff_and_update_schedule(
 
         matched = existing_map.get((name, dow)) or (existing_map.get(code) if code else None)
         if matched:
-            # Kiểm tra đổi phòng học
             if new_room and matched.room != new_room:
                 changes.append(f"Môn {name}: Đổi phòng từ {matched.room} sang {new_room}")
                 matched.room = new_room
-            # Kiểm tra đổi giờ học
-            if new_start and matched.start_time != new_start:
+            if new_start and (matched.start_time != new_start or (new_end and matched.end_time != new_end)):
                 changes.append(f"Môn {name}: Đổi giờ học sang {new_start} - {new_end}")
                 matched.start_time = new_start
                 matched.end_time = new_end
+            if nc.get("start_period") and matched.start_period is None:
+                matched.start_period = nc.get("start_period")
+                matched.end_period = nc.get("end_period")
+            if nc.get("class_format") and not matched.class_format:
+                matched.class_format = nc.get("class_format")
+            if nc.get("start_date") and not matched.start_date:
+                matched.start_date = nc.get("start_date")
+            if nc.get("end_date") and not matched.end_date:
+                matched.end_date = nc.get("end_date")
         else:
-            # Thêm môn mới
             new_item = SchoolClassSchedule(
                 user_id=user_id,
-                school_name="Đại học Phenikaa",
+                school_name=nc.get("school_name") or "Đại học Phenikaa",
                 course_name=name,
                 course_code=code,
                 day_of_week=dow,
+                start_period=nc.get("start_period"),
+                end_period=nc.get("end_period"),
                 start_time=new_start,
                 end_time=new_end,
                 room=new_room,
                 lecturer=nc.get("lecturer"),
                 semester=nc.get("semester", "Học kỳ 2 (2026-2027)"),
+                class_format=nc.get("class_format"),
+                start_date=nc.get("start_date"),
+                end_date=nc.get("end_date"),
                 is_active=True,
             )
             db.add(new_item)
@@ -255,6 +469,7 @@ def trigger_phenikaa_sync(
             f"📋 <b>Chi tiết cập nhật:</b>\n{changes_bullet}\n\n"
             f"💡 <i>Toàn bộ lịch học và ca chạy 10h-14h đã được cân đối trực tiếp trên Lịch Tháng LifeQuest của bạn.</i>"
         )
+        from app.routers.focus.telegram_chat import send_telegram_interactive_msg
         send_telegram_interactive_msg(token, chat_id, tele_msg)
 
     return {

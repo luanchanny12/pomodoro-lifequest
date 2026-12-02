@@ -1,17 +1,21 @@
 import React, { useState, useEffect, useMemo, startTransition } from 'react'
 import {
+  Ban,
   Bell,
   BookOpen,
   Calendar,
   CalendarDays,
+  Check,
   CheckCircle2,
   Clock,
   Coins,
   GraduationCap,
   LayoutGrid,
   MapPin,
+  Pencil,
   Play,
   Plus,
+  RefreshCw,
   Send,
   Sparkles,
   Trash2,
@@ -22,9 +26,15 @@ import {
 import type { DeadlineItem, DeadlinesResponse } from '@/utils/deadlineUtils'
 import { getLocalTodayYmd } from '@/utils/deadlineUtils'
 import { focusService } from '@/services/focusService'
-import { OFFICIAL_PHENIKAA_K17_SCHEDULE, type SchoolScheduleItem } from '@/utils/phenikaaSchedules'
+import {
+  OFFICIAL_PHENIKAA_K17_SCHEDULE,
+  type SchoolScheduleItem,
+  type SchoolAttendanceSummary,
+  type SchoolAttendanceStatus,
+} from '@/utils/phenikaaSchedules'
 import { FinancialJarsCard } from './FinancialJarsCard'
-import { SchoolWeeklyTimetable } from './SchoolWeeklyTimetable'
+import { SchoolWeeklyTimetable, getMondayOfWeek } from './SchoolWeeklyTimetable'
+import { ImportSchoolScheduleModal } from './ImportSchoolScheduleModal'
 import { ScheduleDayDetailCard } from './ScheduleDayDetailCard'
 import { DeadlineMonthCalendar } from './DeadlineMonthCalendar'
 import { AIBreakdownModal } from './AIBreakdownModal'
@@ -89,14 +99,45 @@ const FinanceScheduleHubModalComponent: React.FC<FinanceScheduleHubModalProps> =
     return OFFICIAL_PHENIKAA_K17_SCHEDULE
   })
   const [loadingSchedules, setLoadingSchedules] = useState(false)
+  const [showImportScheduleModal, setShowImportScheduleModal] = useState(false)
+  const [attendanceSummary, setAttendanceSummary] = useState<SchoolAttendanceSummary | null>(null)
+
+  const getWeekBounds = (ymd: string) => {
+    const parts = ymd.split('-').map(Number)
+    const ref = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date()
+    const monday = getMondayOfWeek(ref)
+    const sunday = new Date(monday)
+    sunday.setDate(monday.getDate() + 6)
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    return { start: fmt(monday), end: fmt(sunday) }
+  }
+
+  const loadAttendanceSummary = async (targetDate: string = selectedDate) => {
+    if (typeof focusService.getSchoolAttendance !== 'function') return
+    try {
+      const { start, end } = getWeekBounds(targetDate)
+      const data = await focusService.getSchoolAttendance(start, end)
+      setAttendanceSummary(data)
+    } catch {
+      // Ignore quietly if unauthenticated/offline
+    }
+  }
 
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab)
       setSelectedDate(todayYmd)
       loadSchoolSchedules()
+      loadAttendanceSummary(todayYmd)
     }
   }, [isOpen, initialTab, todayYmd])
+
+  useEffect(() => {
+    if (isOpen && activeTab === 'schedule') {
+      loadAttendanceSummary(selectedDate)
+    }
+  }, [selectedDate, isOpen, activeTab])
 
   const loadSchoolSchedules = async () => {
     try {
@@ -251,9 +292,36 @@ const FinanceScheduleHubModalComponent: React.FC<FinanceScheduleHubModalProps> =
       await focusService.deleteSchoolScheduleItem(courseId)
       toast.success(`Đã xóa môn "${courseName}"!`)
       await loadSchoolSchedules()
+      await loadAttendanceSummary(selectedDate)
       await onRefreshDeadlines()
     } catch {
       toast.error('Chưa thể xóa môn học!')
+    }
+  }
+
+  const handleToggleAttendance = async (
+    scheduleId: number,
+    classDate: string,
+    nextStatus?: SchoolAttendanceStatus
+  ) => {
+    if (typeof focusService.toggleSchoolAttendance !== 'function') return
+    try {
+      const updated = await focusService.toggleSchoolAttendance({
+        schedule_id: scheduleId,
+        class_date: classDate,
+        status: nextStatus,
+      })
+      if (updated.status === 'attended') {
+        toast.success('Đã điểm danh đi học thành công! ✅')
+      } else if (updated.status === 'cancelled') {
+        toast.info('Đã đánh dấu buổi học hôm nay nghỉ / hủy lớp.')
+      } else {
+        toast.info('Đã cập nhật lại trạng thái chưa điểm danh.')
+      }
+      await loadAttendanceSummary(selectedDate)
+      await onRefreshDeadlines()
+    } catch {
+      toast.error('Không thể cập nhật trạng thái điểm danh!')
     }
   }
 
@@ -386,15 +454,26 @@ const FinanceScheduleHubModalComponent: React.FC<FinanceScheduleHubModalProps> =
                     <span>{sendingSchoolTelegram ? 'Đang gửi...' : '📲 Nhắc Lịch Học PKA'}</span>
                   </button>
 
+                  {/* Nút Đồng bộ / Dán & Sửa TKB Phenikaa */}
+                  <button
+                    type="button"
+                    onClick={() => setShowImportScheduleModal(true)}
+                    title="Dán bảng thời khóa biểu từ Cổng ĐT Phenikaa, sửa môn hoặc đồng bộ 2 tuần/lần"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-400/40 font-semibold text-xs transition-all cursor-pointer shadow-sm"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-indigo-300" />
+                    <span>🔄 Đồng bộ / Dán TKB Phenikaa</span>
+                  </button>
+
                   {onOpenNotificationSettings && (
                     <button
                       type="button"
                       onClick={onOpenNotificationSettings}
-                      title="Cài đặt thông báo Telegram"
+                      title="Cài đặt thông báo Telegram sáng & trước 60 phút"
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-medium transition cursor-pointer"
                     >
                       <Bell className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Cài đặt nhắc</span>
+                      <span>Nhắc 06:15 & trước 1h</span>
                     </button>
                   )}
 
@@ -425,122 +504,184 @@ const FinanceScheduleHubModalComponent: React.FC<FinanceScheduleHubModalProps> =
                 />
               )}
 
-              {/* 🌟 BỐ CỤC 2 CỘT CHO LỊCH HỌC PHENIKAA */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                {/* Cột trái (8/12 ~ 67%): Bảng Thời Khóa Biểu Tuần Phenikaa (CHỈ CHỨA MÔN HỌC) */}
-                <div className="lg:col-span-8">
-                  <SchoolWeeklyTimetable
-                    schedules={schoolSchedules}
-                    todayYmd={todayYmd}
-                    selectedDate={selectedDate}
-                    onSelectDate={setSelectedDate}
-                    onOpenQuickAdd={(d) => {
-                      setAddFormDate(d)
-                      setShowAddForm(true)
-                    }}
-                  />
-                </div>
-
-                {/* Cột phải (4/12 ~ 33%): Chi tiết môn học của ngày được chọn */}
-                <div className="lg:col-span-4 rounded-2xl bg-slate-900/90 border border-slate-700/80 shadow-md p-3.5 sm:p-4 space-y-3">
-                  <div className="flex items-center justify-between pb-2.5 border-b border-slate-800">
-                    <div>
-                      <h4 className="text-sm font-bold text-white flex items-center gap-1.5">
-                        <Calendar className="w-4 h-4 text-sky-400" />
-                        <span>Môn Học Ngày: {selectedDate}</span>
-                      </h4>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        {selectedDayClasses.length === 0
-                          ? 'Ngày này không có lịch học trường'
-                          : `Có ${selectedDayClasses.length} môn học/tiết học`}
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={sendingSchoolTelegram || selectedDayClasses.length === 0}
-                      onClick={handleSchoolScheduleTelegramNudge}
-                      className="p-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 text-xs font-semibold disabled:opacity-50 cursor-pointer"
-                      title="Gửi môn học ngày này sang Telegram"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                    </button>
+              {/* 🌟 HERO SECTION: LỊCH HỌC & ĐIỂM DANH NGÀY ĐANG CHỌN (FULL WIDTH, RÕ RÀNG) */}
+              <div className="rounded-2xl bg-slate-900/90 border border-slate-700/80 shadow-md p-3.5 sm:p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
+                  <div>
+                    <h4 className="text-sm font-bold text-white flex items-center gap-1.5">
+                      <Calendar className="w-4 h-4 text-sky-400" />
+                      <span>
+                        Môn Học Ngày: {selectedDate}
+                        {selectedDate === todayYmd && (
+                          <span className="ml-2 text-[10px] px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-300 border border-orange-400/40 font-extrabold">
+                            Hôm nay
+                          </span>
+                        )}
+                      </span>
+                    </h4>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      {selectedDayClasses.length === 0
+                        ? 'Ngày này không có lịch học trường'
+                        : `Có ${selectedDayClasses.length} môn học — Tick "✅ Đã đi học" khi bạn tới lớp`}
+                    </p>
                   </div>
 
-                  <div className="space-y-2 max-h-[460px] overflow-y-auto pr-0.5 custom-scrollbar">
-                    {selectedDayClasses.length === 0 ? (
-                      <div className="py-8 text-center text-slate-500 text-xs flex flex-col items-center justify-center space-y-2 p-3">
-                        <BookOpen className="w-7 h-7 text-sky-500/70" />
-                        {selectedDate < '2026-11-30' ? (
-                          <>
-                            <p className="text-sky-300 font-semibold">
-                              🏛️ Kỳ học chính thức bắt đầu từ Thứ 2, 30/11/2026
-                            </p>
-                            <p className="text-slate-400 text-[11px] max-w-xs">
-                              Hôm nay ({selectedDate}) bạn chưa có lịch học tại trường. Lịch học sẽ tự động bắt đầu từ tuần ngày 30/11!
-                            </p>
-                            <button
-                              type="button"
-                              onClick={() => setSelectedDate('2026-11-30')}
-                              className="mt-2 px-3 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 border border-sky-400/40 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <span>👉 Xem ngày 30/11 (Thứ 2)</span>
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <p className="text-slate-300 font-medium">Không có tiết học Phenikaa trong ngày này.</p>
-                            <span className="text-[11px] text-slate-500">
-                              Bấm vào các ngày Thứ 2, 4, 5, 6 trên bảng để xem chi tiết môn học!
-                            </span>
-                          </>
-                        )}
-                      </div>
+                  <button
+                    type="button"
+                    disabled={sendingSchoolTelegram || selectedDayClasses.length === 0}
+                    onClick={handleSchoolScheduleTelegramNudge}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/40 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                    title="Gửi lịch học hôm nay sang Telegram"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Gửi sang Telegram</span>
+                  </button>
+                </div>
+
+                {selectedDayClasses.length === 0 ? (
+                  <div className="py-5 text-center text-slate-500 text-xs flex flex-col items-center justify-center space-y-2">
+                    <BookOpen className="w-6 h-6 text-sky-500/70" />
+                    {selectedDate < '2026-11-30' ? (
+                      <>
+                        <p className="text-sky-300 font-semibold">
+                          🏛️ Kỳ học chính thức bắt đầu từ Thứ 2, 30/11/2026
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDate('2026-11-30')}
+                          className="px-3 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 border border-sky-400/40 text-xs font-bold transition cursor-pointer"
+                        >
+                          👉 Xem ngày 30/11 (Thứ 2)
+                        </button>
+                      </>
                     ) : (
-                      selectedDayClasses.map((c) => (
+                      <p className="text-slate-400">
+                        Không có tiết học Phenikaa vào ngày {selectedDate}. Bấm vào Thứ 2, 4, 5, 6 ở bảng bên dưới để xem chi tiết!
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {selectedDayClasses.map((c) => {
+                      const attRec = attendanceSummary?.items.find(
+                        (a) => a.schedule_id === c.id && a.class_date === selectedDate
+                      )
+                      const attStatus: SchoolAttendanceStatus = attRec?.status || 'pending'
+                      return (
                         <div
                           key={`class-detail-${c.id}`}
-                          className="rounded-xl border border-blue-500/40 bg-gradient-to-br from-blue-950/70 to-slate-900 p-3 space-y-2"
+                          className={`rounded-xl border p-3 space-y-2.5 transition-all ${
+                            attStatus === 'attended'
+                              ? 'border-emerald-500/60 bg-gradient-to-br from-emerald-950/60 to-slate-900'
+                              : attStatus === 'cancelled'
+                              ? 'border-slate-700 bg-slate-900/60 opacity-70'
+                              : 'border-blue-500/40 bg-gradient-to-br from-blue-950/70 to-slate-900'
+                          }`}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="font-bold text-white text-xs sm:text-sm leading-snug">
                               {c.course_name}
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCourse(c.id, c.course_name)}
-                              className="p-1 text-slate-500 hover:text-rose-400 transition"
-                              title="Xóa môn này"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setShowImportScheduleModal(true)}
+                                className="p-1 text-slate-400 hover:text-sky-300 transition cursor-pointer"
+                                title="Chỉnh sửa lịch môn này"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCourse(c.id, c.course_name)}
+                                className="p-1 text-slate-500 hover:text-rose-400 transition cursor-pointer"
+                                title="Xóa môn này"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
 
                           <div className="flex items-center gap-2 flex-wrap text-[11px]">
                             <span className="inline-flex items-center gap-1 font-bold px-2 py-0.5 rounded-md bg-blue-500/20 text-blue-300 border border-blue-500/30">
                               <Clock className="w-3 h-3 text-blue-400" />
-                              <span>{c.start_time} - {c.end_time}</span>
+                              <span>{attRec?.override_time || `${c.start_time} - ${c.end_time}`}</span>
                             </span>
-                            {c.room && (
+                            {(attRec?.override_room || c.room) && (
                               <span className="inline-flex items-center gap-1 font-semibold px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">
                                 <MapPin className="w-2.5 h-2.5 text-amber-400" />
-                                <span>Phòng: {c.room}</span>
+                                <span>Phòng: {attRec?.override_room || c.room}</span>
                               </span>
                             )}
                           </div>
 
                           {c.lecturer && (
-                            <div className="text-[11px] text-slate-300 flex items-center gap-1 pt-1 border-t border-slate-800">
+                            <div className="text-[11px] text-slate-300 flex items-center gap-1 pt-1 border-t border-slate-800/80">
                               <User className="w-3 h-3 text-sky-400" />
                               <span>Giảng viên: {c.lecturer}</span>
                             </div>
                           )}
+
+                          <div className="flex items-center gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleToggleAttendance(
+                                  c.id,
+                                  selectedDate,
+                                  attStatus === 'attended' ? 'pending' : 'attended'
+                                )
+                              }
+                              className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                                attStatus === 'attended'
+                                  ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50 hover:bg-emerald-500/35'
+                                  : 'bg-sky-500/20 text-sky-200 border border-sky-400/40 hover:bg-emerald-500/25 hover:text-emerald-200 hover:border-emerald-400/50'
+                              }`}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>{attStatus === 'attended' ? 'Đã đi học ✓' : 'Tick đã đi học'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleToggleAttendance(
+                                  c.id,
+                                  selectedDate,
+                                  attStatus === 'cancelled' ? 'pending' : 'cancelled'
+                                )
+                              }
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                                attStatus === 'cancelled'
+                                  ? 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                                  : 'bg-slate-800 text-slate-400 border border-slate-700 hover:text-rose-300'
+                              }`}
+                              title={attStatus === 'cancelled' ? 'Khôi phục buổi học' : 'Đánh dấu hôm nay nghỉ'}
+                            >
+                              <Ban className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      ))
-                    )}
+                      )
+                    })}
                   </div>
-                </div>
+                )}
               </div>
+
+              {/* 🌟 BẢNG THỜI KHÓA BIỂU TUẦN TOÀN CHIỀU RỘNG (KHÔNG BỊ BÓP HẸP) */}
+              <SchoolWeeklyTimetable
+                schedules={schoolSchedules}
+                todayYmd={todayYmd}
+                selectedDate={selectedDate}
+                onSelectDate={setSelectedDate}
+                attendanceItems={attendanceSummary?.items}
+                attendanceStats={attendanceSummary || undefined}
+                onToggleAttendance={handleToggleAttendance}
+                onEditCourse={() => setShowImportScheduleModal(true)}
+                onOpenQuickAdd={(d) => {
+                  setAddFormDate(d)
+                  setShowAddForm(true)
+                }}
+              />
             </div>
           ) : activeTab === 'calendar' ? (
             /* ═══════════ TAB 2: VIỆC CẦN LÀM & DEADLINE CHUYÊN BIỆT ═══════════ */
@@ -653,6 +794,18 @@ const FinanceScheduleHubModalComponent: React.FC<FinanceScheduleHubModalProps> =
           deadlines={tasksAndDeadlines}
         />
       )}
+
+      {/* Import / Sửa / Đồng bộ TKB Phenikaa Modal */}
+      <ImportSchoolScheduleModal
+        isOpen={showImportScheduleModal}
+        onClose={() => setShowImportScheduleModal(false)}
+        schedules={schoolSchedules}
+        onRefresh={() => {
+          loadSchoolSchedules()
+          loadAttendanceSummary(selectedDate)
+          onRefreshDeadlines()
+        }}
+      />
     </div>
   )
 }

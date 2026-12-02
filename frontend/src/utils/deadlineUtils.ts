@@ -20,6 +20,9 @@ export interface DeadlineItem {
   quadrant?: number | null
   time_range?: string
   room?: string
+  schedule_id?: number
+  attendance_status?: 'pending' | 'attended' | 'absent' | 'cancelled'
+  checked_in_at?: string | null
 }
 
 export interface DeadlineSummary {

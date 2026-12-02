@@ -21,6 +21,22 @@ vi.mock('../services/focusService', () => ({
     getJarTransactions: vi.fn(),
     getSchoolSchedule: vi.fn(),
     getSchoolSchedules: vi.fn().mockResolvedValue([]),
+    getSchoolAttendance: vi.fn().mockResolvedValue({
+      start_date: '2026-11-16',
+      end_date: '2026-11-22',
+      items: [],
+      attended_count: 0,
+      absent_count: 0,
+      cancelled_count: 0,
+      total_scheduled: 1,
+      attendance_rate: 0,
+    }),
+    toggleSchoolAttendance: vi.fn().mockResolvedValue({
+      id: 1,
+      schedule_id: 104,
+      class_date: '2026-11-19',
+      status: 'attended',
+    }),
     createGoal: vi.fn(),
     updateGoal: vi.fn(),
     createMatrixTask: vi.fn(),
@@ -194,6 +210,26 @@ describe('SchoolWeeklyTimetable Component', () => {
 
     // Check gig shift
     expect(screen.getAllByText(/Ca kiếm tiền/i).length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('supports ticking attendance and compacting empty days', async () => {
+    const onToggleAttendance = vi.fn().mockResolvedValue(undefined)
+    render(
+      <SchoolWeeklyTimetable
+        items={sampleItems}
+        todayYmd="2026-11-19"
+        onToggleAttendance={onToggleAttendance}
+      />
+    )
+
+    const tickButtons = screen.getAllByRole('button', { name: /Tick đi học/i })
+    expect(tickButtons.length).toBeGreaterThanOrEqual(1)
+    fireEvent.click(tickButtons[0])
+    expect(onToggleAttendance).toHaveBeenCalledTimes(1)
+
+    const compactBtn = screen.getByRole('button', { name: /Thu gọn ngày trống/i })
+    fireEvent.click(compactBtn)
+    expect(screen.getByRole('button', { name: /Hiện đủ 7 ngày/i })).toBeInTheDocument()
   })
 })
 

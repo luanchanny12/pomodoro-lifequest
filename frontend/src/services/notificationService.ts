@@ -14,6 +14,10 @@ export interface BackendNotificationSettings {
   telegram_interval_hours?: number
   telegram_task_reminder_enabled?: boolean
   telegram_deadline_reminder_enabled?: boolean
+  telegram_school_daily_enabled?: boolean
+  school_daily_reminder_time?: string
+  telegram_pre_class_enabled?: boolean
+  pre_class_reminder_minutes?: number
   app_public_url?: string | null
   updated_at: string
 }

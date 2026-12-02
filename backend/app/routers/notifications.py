@@ -11,10 +11,11 @@ from fastapi import APIRouter, Depends, HTTPException, Header, Query
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import NotificationSetting, DailyMatrixTask, StudySessionLog, StudyGoal, SchoolClassSchedule, TetEarningPlan
+from app.models import NotificationSetting, DailyMatrixTask, StudySessionLog, StudyGoal, SchoolClassSchedule, SchoolClassAttendance, TetEarningPlan
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional, get_current_user
 from app.routers.focus.common import get_active_deduped_q1_tasks
+from app.services.phenikaa_sync import is_class_scheduled_on_date
 from app.schemas import (
     NotificationSettingsResponse,
     NotificationSettingsUpdate,
@@ -109,9 +110,12 @@ def _query_user_deadlines(db: Session, user_id: Optional[int], today_vn: date) -
     return entries
 
 
-def send_telegram_msg(token: str, chat_id: str, message: str) -> dict:
+def send_telegram_msg(token: str, chat_id: str, message: str, reply_markup: Optional[dict] = None) -> dict:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({"chat_id": chat_id, "text": message, "parse_mode": "HTML"}).encode("utf-8")
+    body: dict = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
+    if reply_markup:
+        body["reply_markup"] = reply_markup
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -120,6 +124,89 @@ def send_telegram_msg(token: str, chat_id: str, message: str) -> dict:
     with urllib.request.urlopen(req, timeout=10) as response:
         res_body = response.read().decode("utf-8")
         return json.loads(res_body)
+
+
+def _get_today_school_classes(db: Session, user_id: Optional[int], today_vn: date):
+    """Lấy danh sách môn học hôm nay kèm bản ghi điểm danh/ghi đè phòng giờ."""
+    if not user_id:
+        return []
+    raw_classes = db.query(SchoolClassSchedule).filter(
+        SchoolClassSchedule.user_id == user_id,
+        SchoolClassSchedule.is_active == True,
+    ).order_by(SchoolClassSchedule.start_time.asc()).all()
+
+    semester_start_date = date(2026, 11, 30)
+    classes = [
+        c for c in raw_classes
+        if is_class_scheduled_on_date(c, today_vn)
+        and (getattr(c, "start_date", None) is not None or today_vn >= semester_start_date)
+    ]
+    if not classes:
+        return []
+
+    att_rows = db.query(SchoolClassAttendance).filter(
+        SchoolClassAttendance.user_id == user_id,
+        SchoolClassAttendance.class_date == today_vn,
+    ).all()
+    att_map = {a.schedule_id: a for a in att_rows}
+    results = []
+    for c in classes:
+        att = att_map.get(c.id)
+        eff_room = (att.override_room if att and att.override_room else c.room) or "Chưa rõ"
+        eff_time = (att.override_time if att and att.override_time else f"{c.start_time} - {c.end_time}")
+        results.append((c, att, eff_time, eff_room))
+    return results
+
+
+def _build_school_daily_message(
+    db: Session,
+    user_id: Optional[int],
+    display_name: str,
+    today_vn: date,
+    app_url: str = "https://pomodoro-lifequest.vercel.app",
+):
+    """Soạn tin nhắn tổng hợp Lịch Học Phenikaa hôm nay cho Telegram."""
+    weekday_vn = today_vn.weekday() + 2
+    day_names = {2: "Thứ Hai", 3: "Thứ Ba", 4: "Thứ Tư", 5: "Thứ Năm", 6: "Thứ Sáu", 7: "Thứ Bảy", 8: "Chủ Nhật"}
+    day_name_str = day_names.get(weekday_vn, "Hôm nay")
+    date_display_str = today_vn.strftime("%d/%m/%Y")
+
+    rows = _get_today_school_classes(db, user_id, today_vn)
+    active_rows = [(c, att, eff_time, eff_room) for c, att, eff_time, eff_room in rows if not (att and att.status == "cancelled")]
+
+    plan = db.query(TetEarningPlan).filter(
+        TetEarningPlan.user_id == user_id,
+        TetEarningPlan.is_active == True,
+    ).first() if user_id else None
+
+    lines = [
+        "🏛️ <b>LỊCH HỌC TRƯỜNG PHENIKAA HÔM NAY</b>",
+        f"📅 <i>{day_name_str}, ngày {date_display_str}</i>\n",
+        f"Chào <b>{display_name}</b>!",
+    ]
+
+    if active_rows:
+        lines.append(f"Hôm nay bạn có <b>{len(active_rows)} môn học/tiết học</b> trên trường:")
+        for idx, (c, att, eff_time, eff_room) in enumerate(active_rows, 1):
+            status_tag = " ✅ <i>(Đã đi học)</i>" if att and att.status == "attended" else ""
+            room_str = f" | 📍 Phòng: <code>{eff_room}</code>" if eff_room else ""
+            lecturer_str = f" | GV: {c.lecturer}" if c.lecturer else ""
+            lines.append(
+                f"<b>{idx}. {c.course_name}</b>{status_tag}\n"
+                f"   ⏰ <b>{eff_time}</b>{room_str}{lecturer_str}"
+            )
+    else:
+        lines.append("🎉 Hôm nay bạn <b>không có tiết học nào</b> trên trường Đại học Phenikaa!")
+
+    if plan and getattr(plan, "shift_enabled", False):
+        s_name = getattr(plan, "shift_name", "Ca làm việc") or "Ca làm việc"
+        s_start = getattr(plan, "daily_shift_start", "10:00")
+        s_end = getattr(plan, "daily_shift_end", "14:00")
+        lines.append(f"\n🛵 <b>Ca kiếm tiền hôm nay:</b> {s_start} - {s_end} ({s_name})")
+
+    lines.append("\n💡 <i>Hệ thống sẽ nhắc lại trước mỗi tiết 60 phút. Đến lớp nhớ tick điểm danh nhé! 🚀</i>")
+    lines.append(f"👉 <a href='{app_url}'>Mở Thời Khóa Biểu & Điểm Danh</a>")
+    return "\n".join(lines), len(active_rows)
 
 
 def _parse_hhmm(value, fallback: str):
@@ -532,6 +619,76 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 db.rollback()
                 details.append(f"Lỗi gửi nhắc định kỳ (Chat ID {chat_id[:4]}***): {str(e)}")
 
+        # 5. Check Daily Morning School Schedule Reminder (mặc định 06:15 sáng GMT+7, chỉ gửi ngày có lịch)
+        school_daily_enabled = getattr(setting, "telegram_school_daily_enabled", True)
+        if school_daily_enabled is not False and setting.user_id:
+            school_time = getattr(setting, "school_daily_reminder_time", None) or "06:15"
+            school_due = _is_due(now_vn, school_time, getattr(setting, "last_school_daily_sent_date", None), today_str)
+            if school_due:
+                school_msg, class_count = _build_school_daily_message(db, setting.user_id, display_name, today_vn, app_url)
+                if class_count > 0:
+                    try:
+                        send_telegram_msg(bot_token, chat_id, school_msg)
+                        setting.last_school_daily_sent_date = today_str
+                        db.commit()
+                        sent_any = True
+                        details.append(f"Đã gửi lịch học Phenikaa ({class_count} môn) tới Chat ID {chat_id[:4]}***")
+                    except Exception as e:
+                        db.rollback()
+                        details.append(f"Lỗi gửi lịch học ngày (Chat ID {chat_id[:4]}***): {str(e)}")
+                else:
+                    setting.last_school_daily_sent_date = today_str
+                    db.commit()
+
+        # 6. Check Pre-Class Reminder (~60 phút trước giờ vào lớp)
+        pre_class_enabled = getattr(setting, "telegram_pre_class_enabled", True)
+        if pre_class_enabled is not False and setting.user_id:
+            lead_minutes = getattr(setting, "pre_class_reminder_minutes", None) or 60
+            today_classes = _get_today_school_classes(db, setting.user_id, today_vn)
+            for sc, att, eff_time, eff_room in today_classes:
+                if att and (att.status in ("attended", "absent", "cancelled") or att.reminded_pre_class_at is not None):
+                    continue
+                raw_start = eff_time.split("-")[0].strip()
+                c_hour, c_min = _parse_hhmm(raw_start, sc.start_time or "07:00")
+                class_start_dt = now_vn.replace(hour=c_hour, minute=c_min, second=0, microsecond=0)
+                mins_until = (class_start_dt - now_vn).total_seconds() / 60.0
+                if 0 < mins_until <= (lead_minutes + 5):
+                    mins_display = max(1, int(round(mins_until)))
+                    lec_str = f"\n👨‍🏫 <b>Giảng viên:</b> {sc.lecturer}" if sc.lecturer else ""
+                    pre_msg = (
+                        f"🎒 <b>[Sắp Đến Giờ Học - Còn ~{mins_display} phút!]</b>\n\n"
+                        f"📚 <b>Môn học:</b> {sc.course_name}\n"
+                        f"⏰ <b>Thời gian:</b> {eff_time}\n"
+                        f"📍 <b>Phòng học:</b> <code>{eff_room}</code>{lec_str}\n\n"
+                        f"💡 <i>Chuẩn bị đồ đạc/tài liệu lên đường nhé {display_name}! Đến lớp bấm nút bên dưới để điểm danh:</i>\n"
+                        f"👉 <a href='{app_url}'>Mở Web Tick Điểm Danh</a>"
+                    )
+                    kb = {
+                        "inline_keyboard": [[
+                            {"text": "✅ Đã đi học", "callback_data": f"attend_yes_{sc.id}_{today_str}"},
+                            {"text": "🚫 Hôm nay nghỉ", "callback_data": f"attend_off_{sc.id}_{today_str}"},
+                        ]]
+                    }
+                    try:
+                        send_telegram_msg(bot_token, chat_id, pre_msg, reply_markup=kb)
+                        if att is None:
+                            att = SchoolClassAttendance(
+                                user_id=setting.user_id,
+                                schedule_id=sc.id,
+                                class_date=today_vn,
+                                status="pending",
+                                reminded_pre_class_at=datetime.datetime.utcnow(),
+                            )
+                            db.add(att)
+                        else:
+                            att.reminded_pre_class_at = datetime.datetime.utcnow()
+                        db.commit()
+                        sent_any = True
+                        details.append(f"Đã nhắc trước giờ học môn {sc.course_name} tới Chat ID {chat_id[:4]}***")
+                    except Exception as e:
+                        db.rollback()
+                        details.append(f"Lỗi nhắc trước giờ học (Chat ID {chat_id[:4]}***): {str(e)}")
+
     return {
         "status": "success",
         "current_time_vn": current_time_str,
@@ -556,6 +713,10 @@ def _get_or_create_settings(db: Session, user_id: Optional[int] = None) -> Notif
                 telegram_interval_hours=0,
                 telegram_task_reminder_enabled=True,
                 telegram_deadline_reminder_enabled=True,
+                telegram_school_daily_enabled=True,
+                school_daily_reminder_time="06:15",
+                telegram_pre_class_enabled=True,
+                pre_class_reminder_minutes=60,
                 updated_at=datetime.datetime.utcnow(),
             )
             db.add(setting)
@@ -579,6 +740,10 @@ def _get_or_create_settings(db: Session, user_id: Optional[int] = None) -> Notif
         telegram_interval_hours=0,
         telegram_task_reminder_enabled=True,
         telegram_deadline_reminder_enabled=True,
+        telegram_school_daily_enabled=True,
+        school_daily_reminder_time="06:15",
+        telegram_pre_class_enabled=True,
+        pre_class_reminder_minutes=60,
         updated_at=datetime.datetime.utcnow(),
     )
 
@@ -934,54 +1099,14 @@ def send_school_schedule_reminder_now(
 
     now_vn = _vn_now()
     today_vn = now_vn.date()
-    weekday_vn = today_vn.weekday() + 2  # Thứ 2 = 2 ... Chủ nhật = 8
-    day_names = {2: "Thứ Hai", 3: "Thứ Ba", 4: "Thứ Tư", 5: "Thứ Năm", 6: "Thứ Sáu", 7: "Thứ Bảy", 8: "Chủ Nhật"}
-    day_name_str = day_names.get(weekday_vn, "Hôm nay")
-    date_display_str = today_vn.strftime("%d/%m/%Y")
     display_name = user.display_name or "Bạn"
+    app_url = (setting.app_public_url or os.getenv("APP_PUBLIC_URL") or "https://pomodoro-lifequest.vercel.app").rstrip("/")
 
-    classes = db.query(SchoolClassSchedule).filter(
-        SchoolClassSchedule.user_id == user.id,
-        SchoolClassSchedule.day_of_week == weekday_vn,
-        SchoolClassSchedule.is_active == True,
-    ).order_by(SchoolClassSchedule.start_time.asc()).all()
-
-    plan = db.query(TetEarningPlan).filter(
-        TetEarningPlan.user_id == user.id,
-        TetEarningPlan.is_active == True,
-    ).first()
-
-    lines = [
-        f"🏛️ <b>LỊCH HỌC TRƯỜNG PHENIKAA HÔM NAY</b>",
-        f"📅 <i>{day_name_str}, ngày {date_display_str}</i>\n",
-        f"Chào <b>{display_name}</b>!",
-    ]
-
-    if classes:
-        lines.append(f"Hôm nay bạn có <b>{len(classes)} môn học/tiết học</b> trên trường:")
-        for idx, c in enumerate(classes, 1):
-            room_str = f" | 📍 Phòng: <code>{c.room}</code>" if c.room else ""
-            lecturer_str = f" | GV: {c.lecturer}" if c.lecturer else ""
-            lines.append(
-                f"<b>{idx}. {c.course_name}</b>\n"
-                f"   ⏰ <b>{c.start_time} - {c.end_time}</b>{room_str}{lecturer_str}"
-            )
-    else:
-        lines.append("🎉 Hôm nay bạn <b>không có tiết học nào</b> trên trường Đại học Phenikaa!")
-
-    if plan and getattr(plan, "shift_enabled", False):
-        s_name = getattr(plan, "shift_name", "Ca làm việc") or "Ca làm việc"
-        s_start = getattr(plan, "daily_shift_start", "10:00")
-        s_end = getattr(plan, "daily_shift_end", "14:00")
-        lines.append(f"\n🛵 <b>Ca kiếm tiền hôm nay:</b> {s_start} - {s_end} ({s_name})")
-
-    lines.append("\n💡 <i>Chúc bạn đến lớp đúng giờ, học tập tập trung và hoàn thành tốt ngày hôm nay! 🚀</i>")
-
-    msg = "\n".join(lines)
+    msg, class_count = _build_school_daily_message(db, user.id, display_name, today_vn, app_url)
     _send_telegram_with_friendly_errors(bot_token, chat_id, msg)
     return {
-        "message": f"Đã gửi nhắc nhở {len(classes)} môn học Phenikaa hôm nay tới Telegram!",
+        "message": f"Đã gửi nhắc nhở {class_count} môn học Phenikaa hôm nay tới Telegram!",
         "ok": True,
-        "count": len(classes),
+        "count": class_count,
         "preview": msg[:150] + "...",
     }

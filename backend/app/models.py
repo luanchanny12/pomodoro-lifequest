@@ -475,6 +475,12 @@ class NotificationSetting(Base):
     last_morning_sent_date = Column(String, nullable=True)
     last_evening_sent_date = Column(String, nullable=True)
     last_deadline_nudge_date = Column(String, nullable=True)
+    # Thông báo Lịch Học Phenikaa theo ngày & trước giờ học 1 tiếng
+    telegram_school_daily_enabled = Column(Boolean, default=True)
+    school_daily_reminder_time = Column(String, default="06:15")
+    last_school_daily_sent_date = Column(String, nullable=True)
+    telegram_pre_class_enabled = Column(Boolean, default=True)
+    pre_class_reminder_minutes = Column(Integer, default=60)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -593,8 +599,32 @@ class SchoolClassSchedule(Base):
     room = Column(String, nullable=True)
     lecturer = Column(String, nullable=True)
     semester = Column(String, nullable=True)
+    class_format = Column(String, nullable=True)  # "Lý thuyết", "Thực hành", "E-learning"
+    start_date = Column(Date, nullable=True)      # Ngày bắt đầu học phần
+    end_date = Column(Date, nullable=True)        # Ngày kết thúc học phần
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SchoolClassAttendance(Base):
+    """Theo dõi điểm danh từng buổi học & trạng thái nhắc trước giờ học."""
+    __tablename__ = "school_class_attendances"
+    __table_args__ = (
+        Index("idx_school_attendance_user_date", "user_id", "class_date"),
+        Index("idx_school_attendance_sched_date", "user_id", "schedule_id", "class_date"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    schedule_id = Column(Integer, ForeignKey("school_class_schedules.id", ondelete="CASCADE"), nullable=False, index=True)
+    class_date = Column(Date, nullable=False, index=True)
+    status = Column(String, default="pending")  # "pending" | "attended" | "absent" | "cancelled"
+    checked_in_at = Column(DateTime, nullable=True)
+    override_room = Column(String, nullable=True)
+    override_time = Column(String, nullable=True)
+    note = Column(Text, nullable=True)
+    reminded_pre_class_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class BankWebhookLog(Base):

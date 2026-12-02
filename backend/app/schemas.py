@@ -1071,8 +1071,12 @@ class NotificationSettingsResponse(BaseModel):
     telegram_chat_id: Optional[str] = None
     telegram_enabled: bool = False
     telegram_interval_hours: int = 0
-    telegram_task_reminder_enabled: bool = True
-    telegram_deadline_reminder_enabled: bool = True
+    telegram_task_reminder_enabled: Optional[bool] = True
+    telegram_deadline_reminder_enabled: Optional[bool] = True
+    telegram_school_daily_enabled: Optional[bool] = True
+    school_daily_reminder_time: Optional[str] = "06:15"
+    telegram_pre_class_enabled: Optional[bool] = True
+    pre_class_reminder_minutes: Optional[int] = 60
     app_public_url: Optional[str] = None
     updated_at: datetime.datetime
 
@@ -1093,6 +1097,10 @@ class NotificationSettingsUpdate(BaseModel):
     telegram_interval_hours: Optional[int] = None
     telegram_task_reminder_enabled: Optional[bool] = None
     telegram_deadline_reminder_enabled: Optional[bool] = None
+    telegram_school_daily_enabled: Optional[bool] = None
+    school_daily_reminder_time: Optional[str] = None
+    telegram_pre_class_enabled: Optional[bool] = None
+    pre_class_reminder_minutes: Optional[int] = None
     app_public_url: Optional[str] = None
 
 
@@ -1375,32 +1383,96 @@ class TetEarningPlanResponse(BaseModel):
 
 
 class SchoolScheduleItemCreate(BaseModel):
-    school_name: Optional[str] = "Trường Đại Học"
+    school_name: Optional[str] = "Đại học Phenikaa"
     course_code: Optional[str] = None
     course_name: str
     day_of_week: int  # 2..7 (Thứ 2 đến Thứ 7), 8 (Chủ nhật)
     start_period: Optional[int] = None
     end_period: Optional[int] = None
     start_time: str = "07:00"
-    end_time: str = "09:15"
+    end_time: str = "09:40"
     room: Optional[str] = None
     lecturer: Optional[str] = None
     semester: Optional[str] = None
+    class_format: Optional[str] = None
+    start_date: Optional[datetime.date] = None
+    end_date: Optional[datetime.date] = None
+
+
+class SchoolScheduleItemUpdate(BaseModel):
+    school_name: Optional[str] = None
+    course_code: Optional[str] = None
+    course_name: Optional[str] = None
+    day_of_week: Optional[int] = None
+    start_period: Optional[int] = None
+    end_period: Optional[int] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    room: Optional[str] = None
+    lecturer: Optional[str] = None
+    semester: Optional[str] = None
+    class_format: Optional[str] = None
+    start_date: Optional[datetime.date] = None
+    end_date: Optional[datetime.date] = None
+    is_active: Optional[bool] = None
 
 
 class SchoolScheduleItemResponse(BaseModel):
     id: int
-    school_name: Optional[str] = "Trường Đại Học"
+    school_name: Optional[str] = "Đại học Phenikaa"
     course_code: Optional[str] = None
     course_name: str
     day_of_week: int
     day_name: str
+    start_period: Optional[int] = None
+    end_period: Optional[int] = None
     start_time: str
     end_time: str
     room: Optional[str] = None
     lecturer: Optional[str] = None
     semester: Optional[str] = None
+    class_format: Optional[str] = None
+    start_date: Optional[datetime.date] = None
+    end_date: Optional[datetime.date] = None
     is_active: bool
+
+
+class SchoolAttendanceToggleRequest(BaseModel):
+    schedule_id: int
+    class_date: datetime.date
+    status: Optional[str] = None  # "attended" | "absent" | "cancelled" | "pending" (None = toggle attended)
+    override_room: Optional[str] = None
+    override_time: Optional[str] = None
+    note: Optional[str] = None
+
+
+class SchoolAttendanceItemResponse(BaseModel):
+    id: int
+    schedule_id: int
+    class_date: datetime.date
+    status: str
+    checked_in_at: Optional[datetime.datetime] = None
+    override_room: Optional[str] = None
+    override_time: Optional[str] = None
+    note: Optional[str] = None
+
+
+class SchoolAttendanceSummaryResponse(BaseModel):
+    start_date: datetime.date
+    end_date: datetime.date
+    items: List[SchoolAttendanceItemResponse] = []
+    attended_count: int = 0
+    absent_count: int = 0
+    cancelled_count: int = 0
+    total_scheduled: int = 0
+    attendance_rate: float = 0.0
+
+
+class SchoolPasteImportRequest(BaseModel):
+    raw_text: str
+    replace_existing: bool = False
+    school_name: Optional[str] = "Đại học Phenikaa"
+    semester: Optional[str] = "Học kỳ 2 (2026-2027)"
 
 
 class DualCoachAdviceResponse(BaseModel):

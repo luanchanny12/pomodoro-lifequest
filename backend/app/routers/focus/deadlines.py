@@ -7,10 +7,11 @@ from datetime import date, datetime, timedelta
 logger = logging.getLogger(__name__)
 
 from app.database import get_db
-from app.models import StudyGoal, SchoolClassSchedule, TetEarningPlan
+from app.models import StudyGoal, SchoolClassSchedule, SchoolClassAttendance, TetEarningPlan
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional
 from app.routers.focus.common import _get_real_user, vn_today, get_active_deduped_q1_tasks
+from app.services.phenikaa_sync import is_class_scheduled_on_date
 
 router = APIRouter()
 
@@ -139,33 +140,55 @@ def get_deadlines(
     date_window_start = today - timedelta(days=7)
     date_window_end = today + timedelta(days=45)
 
-    # 5. Chiếu Lịch học trường lên các ngày trong tháng (bắt đầu từ ngày khai giảng chính thức 30/11/2026)
+    # 5. Chiếu Lịch học trường lên các ngày trong tháng (kèm trạng thái điểm danh / đổi phòng theo ngày)
+    attendance_map: dict = {}
+    if school_classes:
+        att_query = db.query(SchoolClassAttendance).filter(
+            SchoolClassAttendance.class_date >= date_window_start,
+            SchoolClassAttendance.class_date <= date_window_end,
+        )
+        if real_user:
+            att_query = att_query.filter(SchoolClassAttendance.user_id == real_user.id)
+        else:
+            att_query = att_query.filter(SchoolClassAttendance.user_id.is_(None))
+        for att in att_query.all():
+            attendance_map[(att.schedule_id, att.class_date)] = att
+
     semester_start_date = date(2026, 11, 30)
     if school_classes:
-        curr_d = max(date_window_start, semester_start_date)
+        curr_d = date_window_start
         while curr_d <= date_window_end:
-            curr_dow = curr_d.weekday() + 2  # Thứ 2 = 2, Thứ 7 = 7, Chủ nhật = 8
-            matched_classes = [c for c in school_classes if c.day_of_week == curr_dow]
             days_left = (curr_d - today).days
-            for sc in matched_classes:
+            for sc in school_classes:
+                if getattr(sc, "start_date", None) is None and curr_d < semester_start_date:
+                    continue
+                if not is_class_scheduled_on_date(sc, curr_d):
+                    continue
                 s_name = getattr(sc, "school_name", None) or "Trường"
+                att = attendance_map.get((sc.id, curr_d))
+                eff_room = (att.override_room if att and att.override_room else sc.room)
+                eff_time = (att.override_time if att and att.override_time else f"{sc.start_time} - {sc.end_time}")
+                att_status = att.status if att else "pending"
                 deadlines.append({
                     "type": "school_class",
                     "id": f"school_{sc.id}_{curr_d.isoformat()}",
+                    "schedule_id": sc.id,
                     "title": f"📚 {sc.course_name}",
                     "date": curr_d.isoformat(),
                     "days_left": days_left,
                     "urgency": "today" if days_left == 0 else ("past" if days_left < 0 else "soon" if days_left <= 7 else "future"),
                     "current_hours": 0.0,
                     "target_hours": 2.5,
-                    "progress_percent": 100.0 if days_left < 0 else 0.0,
+                    "progress_percent": 100.0 if att_status == "attended" or days_left < 0 else 0.0,
                     "category": f"Lịch Học - {s_name}",
-                    "color": "#3B82F6",
+                    "color": "#10B981" if att_status == "attended" else "#3B82F6",
                     "planet_type": "school",
-                    "notes": f"Phòng: {sc.room or 'N/A'} | Giờ học: {sc.start_time} - {sc.end_time} | GV: {sc.lecturer or 'Chưa rõ'}",
+                    "notes": f"Phòng: {eff_room or 'N/A'} | Giờ học: {eff_time} | GV: {sc.lecturer or 'Chưa rõ'}",
                     "quadrant": None,
-                    "time_range": f"{sc.start_time} - {sc.end_time}",
-                    "room": sc.room,
+                    "time_range": eff_time,
+                    "room": eff_room,
+                    "attendance_status": att_status,
+                    "checked_in_at": att.checked_in_at.isoformat() if att and att.checked_in_at else None,
                 })
             curr_d += timedelta(days=1)
 

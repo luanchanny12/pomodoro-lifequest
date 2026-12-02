@@ -60,6 +60,10 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
   const [telegramIntervalHours, setTelegramIntervalHours] = useState<number>(0)
   const [telegramTaskReminderEnabled, setTelegramTaskReminderEnabled] = useState<boolean>(true)
   const [telegramDeadlineReminderEnabled, setTelegramDeadlineReminderEnabled] = useState<boolean>(true)
+  const [telegramSchoolDailyEnabled, setTelegramSchoolDailyEnabled] = useState<boolean>(true)
+  const [schoolDailyTime, setSchoolDailyTime] = useState<string>('06:15')
+  const [telegramPreClassEnabled, setTelegramPreClassEnabled] = useState<boolean>(true)
+  const [preClassMinutes, setPreClassMinutes] = useState<number>(60)
   const [isSavingTelegram, setIsSavingTelegram] = useState<boolean>(false)
   const [isTestingTelegram, setIsTestingTelegram] = useState<boolean>(false)
   const [isTestingSummary, setIsTestingSummary] = useState<boolean>(false)
@@ -82,6 +86,10 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
           if (typeof s.telegram_interval_hours === 'number') setTelegramIntervalHours(s.telegram_interval_hours)
           if (typeof s.telegram_task_reminder_enabled === 'boolean') setTelegramTaskReminderEnabled(s.telegram_task_reminder_enabled)
           if (typeof s.telegram_deadline_reminder_enabled === 'boolean') setTelegramDeadlineReminderEnabled(s.telegram_deadline_reminder_enabled)
+          if (typeof s.telegram_school_daily_enabled === 'boolean') setTelegramSchoolDailyEnabled(s.telegram_school_daily_enabled)
+          if (s.school_daily_reminder_time) setSchoolDailyTime(s.school_daily_reminder_time)
+          if (typeof s.telegram_pre_class_enabled === 'boolean') setTelegramPreClassEnabled(s.telegram_pre_class_enabled)
+          if (typeof s.pre_class_reminder_minutes === 'number') setPreClassMinutes(s.pre_class_reminder_minutes)
         })
         .catch(() => {})
     } else {
@@ -143,6 +151,22 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
     }
   }
 
+  const buildTelegramSettingsPayload = () => ({
+    telegram_bot_token: telegramToken.trim(),
+    telegram_chat_id: telegramChatId.trim(),
+    telegram_enabled: true,
+    morning_reminder_time: morningTime,
+    evening_reminder_time: eveningTime,
+    telegram_interval_hours: telegramIntervalHours,
+    telegram_task_reminder_enabled: telegramTaskReminderEnabled,
+    telegram_deadline_reminder_enabled: telegramDeadlineReminderEnabled,
+    telegram_school_daily_enabled: telegramSchoolDailyEnabled,
+    school_daily_reminder_time: schoolDailyTime,
+    telegram_pre_class_enabled: telegramPreClassEnabled,
+    pre_class_reminder_minutes: preClassMinutes,
+    app_public_url: appPublicUrl.trim() || undefined,
+  })
+
   const handleSaveTelegramSettings = async () => {
     if (!telegramToken.trim() || !telegramChatId.trim()) {
       toast.error('Vui lòng nhập Bot Token và Chat ID!')
@@ -150,17 +174,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
     }
     setIsSavingTelegram(true)
     try {
-      await notificationService.updateSettings({
-        telegram_bot_token: telegramToken.trim(),
-        telegram_chat_id: telegramChatId.trim(),
-        telegram_enabled: true,
-        morning_reminder_time: morningTime,
-        evening_reminder_time: eveningTime,
-        telegram_interval_hours: telegramIntervalHours,
-        telegram_task_reminder_enabled: telegramTaskReminderEnabled,
-        telegram_deadline_reminder_enabled: telegramDeadlineReminderEnabled,
-        app_public_url: appPublicUrl.trim() || undefined,
-      })
+      await notificationService.updateSettings(buildTelegramSettingsPayload())
       toast.success('Đã lưu cấu hình trợ lý Telegram thành công! 🎉')
     } catch (err: any) {
       toast.error(err.response?.data?.detail || err.message || 'Lỗi lưu cấu hình')
@@ -169,27 +183,18 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
     }
   }
 
-  const handleTestSummary = async (mode: 'morning' | 'evening' | 'interval' | 'deadline_nudge' = 'evening') => {
+  const handleTestSummary = async (mode: 'morning' | 'evening' | 'interval' | 'deadline_nudge' | 'school_daily' = 'evening') => {
     if (!telegramToken.trim() || !telegramChatId.trim()) {
       toast.error('Vui lòng nhập Bot Token và Chat ID và lưu cài đặt trước khi thử!')
       return
     }
     setIsTestingSummary(true)
     try {
-      // Tự động lưu thiết lập trước khi bắn thử để đồng bộ ngay lập tức
-      await notificationService.updateSettings({
-        telegram_bot_token: telegramToken.trim(),
-        telegram_chat_id: telegramChatId.trim(),
-        telegram_enabled: true,
-        morning_reminder_time: morningTime,
-        evening_reminder_time: eveningTime,
-        telegram_interval_hours: telegramIntervalHours,
-        telegram_task_reminder_enabled: telegramTaskReminderEnabled,
-        telegram_deadline_reminder_enabled: telegramDeadlineReminderEnabled,
-        app_public_url: appPublicUrl.trim() || undefined,
-      })
+      await notificationService.updateSettings(buildTelegramSettingsPayload())
       const res =
-        mode === 'deadline_nudge'
+        mode === 'school_daily'
+          ? await notificationService.sendSchoolScheduleReminder()
+          : mode === 'deadline_nudge'
           ? await notificationService.sendDeadlineReminder()
           : await notificationService.testTelegramSummary(mode)
       toast.success(res.message || 'Đã gửi tin nhắn mẫu đến Telegram! 📱')
@@ -212,18 +217,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
         telegramChatId.trim(),
         `🔔 Pomodoro Focus Hub: Kết nối thành công!\n\nLink app: ${appPublicUrl.trim() || 'https://pomodoro-lifequest.vercel.app'}\n\nBạn sẽ nhận được thông báo ${morningTime} sáng và ${eveningTime} tối hàng ngày dù tắt máy tính!`
       )
-      // Save to backend
-      await notificationService.updateSettings({
-        telegram_bot_token: telegramToken.trim(),
-        telegram_chat_id: telegramChatId.trim(),
-        telegram_enabled: true,
-        morning_reminder_time: morningTime,
-        evening_reminder_time: eveningTime,
-        telegram_interval_hours: telegramIntervalHours,
-        telegram_task_reminder_enabled: telegramTaskReminderEnabled,
-        telegram_deadline_reminder_enabled: telegramDeadlineReminderEnabled,
-        app_public_url: appPublicUrl.trim() || undefined,
-      })
+      await notificationService.updateSettings(buildTelegramSettingsPayload())
       toast.success('Đã gửi tin nhắn đến Telegram trên điện thoại của bạn! 📱')
     } catch (err: any) {
       toast.error(err.response?.data?.detail || err.message || 'Lỗi kết nối Telegram')
@@ -643,6 +637,63 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
                   />
                 </div>
 
+                {/* Cài đặt Thông Báo Lịch Học Phenikaa Theo Ngày & Trước 1 Tiếng */}
+                <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-400/25 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-bold text-sky-200 flex items-center gap-1.5">
+                        <span>🏛️ Tự động gửi Lịch Học Phenikaa mỗi sáng</span>
+                      </div>
+                      <p className="text-[10px] text-white/60">
+                        Nhắn danh sách các môn học, giờ & phòng học trong ngày (chỉ gửi những ngày có tiết học).
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="time"
+                        value={schoolDailyTime}
+                        onChange={(e) => setSchoolDailyTime(e.target.value)}
+                        className="px-2 py-1 bg-black/50 border border-white/20 rounded-lg text-[11px] text-white font-mono"
+                      />
+                      <input
+                        type="checkbox"
+                        checked={telegramSchoolDailyEnabled}
+                        onChange={(e) => setTelegramSchoolDailyEnabled(e.target.checked)}
+                        className="w-4 h-4 accent-sky-400 rounded cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
+                    <div>
+                      <div className="text-xs font-bold text-amber-200 flex items-center gap-1.5">
+                        <span>🎒 Nhắc chuẩn bị đi học trước giờ vào lớp</span>
+                      </div>
+                      <p className="text-[10px] text-white/60">
+                        Tự động nhắc trước khi tiết học bắt đầu kèm nút tick "✅ Đã đi học" ngay trên Telegram.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <select
+                        value={preClassMinutes}
+                        onChange={(e) => setPreClassMinutes(Number(e.target.value))}
+                        className="px-2 py-1 bg-black/50 border border-white/20 rounded-lg text-[11px] text-white"
+                      >
+                        <option value={30}>Trước 30 phút</option>
+                        <option value={45}>Trước 45 phút</option>
+                        <option value={60}>Trước 60 phút</option>
+                        <option value={90}>Trước 90 phút</option>
+                      </select>
+                      <input
+                        type="checkbox"
+                        checked={telegramPreClassEnabled}
+                        onChange={(e) => setTelegramPreClassEnabled(e.target.checked)}
+                        className="w-4 h-4 accent-amber-400 rounded cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 {/* Bot Credentials Inputs */}
                 <div className="space-y-2 pt-1">
                   <div className="space-y-1">
@@ -716,6 +767,16 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
                     >
                       <Send className="w-3.5 h-3.5 text-rose-300" />
                       <span>📲 Bắn Thử Nhắc Deadline Ngay</span>
+                    </button>
+
+                    <button
+                      onClick={() => handleTestSummary('school_daily')}
+                      disabled={isTestingSummary}
+                      className="px-3 py-2 bg-sky-600/30 hover:bg-sky-600/50 border border-sky-500/40 text-sky-200 font-bold rounded-xl transition flex items-center gap-1.5 active:scale-95 text-xs disabled:opacity-50"
+                      title="Gửi thử lịch học Phenikaa hôm nay tới Telegram"
+                    >
+                      <Calendar className="w-3.5 h-3.5 text-sky-300" />
+                      <span>🏛️ Bắn Thử Lịch Học PKA</span>
                     </button>
 
                     <button
