@@ -372,6 +372,16 @@ export interface JarTransaction {
   created_at?: string
 }
 
+export interface DailyCashflowResponse {
+  date: string
+  today_income: number
+  today_expense: number
+  today_net: number
+  living_jar_id?: number | null
+  living_jar_balance: number
+  transactions: JarTransaction[]
+}
+
 export interface TetEarningPlan {
   id: number
   plan_name?: string
@@ -1095,7 +1105,7 @@ export const focusService = {
 
   updateSubGoal: async (
     sub_goal_id: number,
-    data: Partial<FinancialSubGoal>
+    data: Partial<FinancialSubGoal> & { jar_id?: number }
   ): Promise<FinancialSubGoal> => {
     const res = await api.put(`/finance/sub-goals/${sub_goal_id}`, data)
     return res.data
@@ -1159,6 +1169,7 @@ export const focusService = {
     category?: string
     description?: string
     jar_id?: number
+    allow_negative?: boolean
   }): Promise<{ status: string; transaction: any; jar: FinancialJar; advice: string }> => {
     try {
       const res = await api.post('/finance/expense', data)
@@ -1177,12 +1188,12 @@ export const focusService = {
           ? jars.findIndex((j) => j.id === data.jar_id)
           : jars.findIndex((j) => j.jar_type === 'LIVING')
         if (idx >= 0) {
-          if (jars[idx].current_balance < data.amount) {
+          if (!data.allow_negative && jars[idx].current_balance < data.amount) {
             const err: any = new Error(`Số dư hũ "${jars[idx].name}" không đủ để chi tiêu ${data.amount.toLocaleString()}đ!`)
             err.response = { data: { detail: err.message }, status: 400 }
             throw err
           }
-          jars[idx] = { ...jars[idx], current_balance: Math.max(0, jars[idx].current_balance - data.amount) }
+          jars[idx] = { ...jars[idx], current_balance: jars[idx].current_balance - data.amount }
           targetJar = jars[idx]
           localStorage.setItem('lifequest_cached_jars', JSON.stringify(jars))
         }
@@ -1203,6 +1214,24 @@ export const focusService = {
         advice: 'Đã trừ chi tiêu thành công. Hãy giữ vững kỷ luật chi tiêu nhé!',
       }
     }
+  },
+
+  logDailyIncome: async (data: {
+    amount: number
+    jar_id?: number
+    category?: string
+    description?: string
+    transaction_time?: string
+  }): Promise<{ status: string; transaction: any; jar: FinancialJar; advice: string }> => {
+    const res = await api.post('/finance/income', data)
+    return res.data
+  },
+
+  getDailyCashflow: async (targetDate?: string): Promise<DailyCashflowResponse> => {
+    const params: Record<string, string> = {}
+    if (targetDate) params.target_date = targetDate
+    const res = await api.get('/finance/daily-cashflow', { params })
+    return res.data
   },
 
   depositGigEarnings: async (data: {

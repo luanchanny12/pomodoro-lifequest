@@ -1227,6 +1227,7 @@ class FinancialSubGoalCreate(BaseModel):
 
 
 class FinancialSubGoalUpdate(BaseModel):
+    jar_id: Optional[int] = None
     title: Optional[str] = None
     target_amount: Optional[float] = None
     saved_amount: Optional[float] = None
@@ -1311,6 +1312,15 @@ class JarTransactionCreate(BaseModel):
     category: str = "khac"  # an_uong, xang_xe, mua_sam, hoc_tap, khac
     description: Optional[str] = None
     transaction_time: Optional[datetime.datetime] = None
+    allow_negative: Optional[bool] = False
+
+
+class DailyIncomeRequest(BaseModel):
+    amount: float
+    jar_id: Optional[int] = None
+    category: str = "thu_nhap"
+    description: Optional[str] = None
+    transaction_time: Optional[datetime.datetime] = None
 
 
 class JarTransactionResponse(BaseModel):
@@ -1323,6 +1333,16 @@ class JarTransactionResponse(BaseModel):
     description: Optional[str] = None
     transaction_time: Optional[datetime.datetime] = None
     created_at: Optional[datetime.datetime] = None
+
+
+class DailyCashflowResponse(BaseModel):
+    date: str
+    today_income: float = 0.0
+    today_expense: float = 0.0
+    today_net: float = 0.0
+    living_jar_id: Optional[int] = None
+    living_jar_balance: float = 0.0
+    transactions: List[JarTransactionResponse] = []
 
 
 class GigDepositRequest(BaseModel):

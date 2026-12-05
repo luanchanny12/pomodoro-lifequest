@@ -47,6 +47,7 @@ import {
   JarTransferModal,
   SubGoalFormModal,
 } from './FinancialSubGoalsModals'
+import { DailyCashflowTab } from './DailyCashflowTab'
 
 interface Props {
   className?: string
@@ -60,6 +61,7 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
   const [schoolSchedules, setSchoolSchedules] = useState<SchoolScheduleItem[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
+  const [activeFinanceTab, setActiveFinanceTab] = useState<'goals' | 'daily'>('goals')
 
   // Modals state
   const [isGigModalOpen, setIsGigModalOpen] = useState(false)
@@ -128,7 +130,7 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
       setJars(safeJars)
       if (planData) setPlan(planData)
       if (adviceData) setAdvice(adviceData)
-      setTransactions(safeTxs.slice(0, 10))
+      setTransactions(safeTxs.slice(0, 50))
       setSchoolSchedules(safeSched)
 
       if (safeJars.length > 0) {
@@ -356,6 +358,8 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
 
   const tetJar = jars.find((j) => j.jar_type === 'TET')
   const livingJar = jars.find((j) => j.jar_type === 'LIVING')
+  const filteredSavingsJars = jars.filter((j) => j.jar_type !== 'LIVING')
+  const savingsJars = filteredSavingsJars.length > 0 ? filteredSavingsJars : jars
 
   const dailyTarget = plan?.daily_target_needed || 250000
   const todayEarned = plan?.today_earned || 0
@@ -456,7 +460,37 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
         </div>
       </div>
 
+      {/* Segmented Tabs: Mục Tiêu Tiết Kiệm vs Chi Tiêu Hằng Ngày */}
+      <div className="px-5 pt-3 pb-1 border-b border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => setActiveFinanceTab('goals')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer ${
+            activeFinanceTab === 'goals'
+              ? 'border-amber-500 text-amber-700 dark:text-amber-300 bg-white dark:bg-slate-900'
+              : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400'
+          }`}
+        >
+          <span>🎯 Mục Tiêu Tiết Kiệm & Mục Tiêu Con ({savingsJars.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveFinanceTab('daily')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer ${
+            activeFinanceTab === 'daily'
+              ? 'border-blue-500 text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-900'
+              : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400'
+          }`}
+        >
+          <span>💸 Quản Lý Chi Tiêu Hằng Ngày (Thu - Chi)</span>
+        </button>
+      </div>
+
       <div className="p-5 space-y-6">
+        {activeFinanceTab === 'daily' ? (
+          <DailyCashflowTab jars={jars} allTransactions={transactions} onRefresh={loadData} />
+        ) : (
+          <>
         {/* 2. Target Countdown & Today Shift Progress */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {/* Card 1: Tiến độ hôm nay hoặc tiến độ tích lũy cá nhân */}
@@ -598,13 +632,13 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
           </div>
         </div>
 
-        {/* 3. Grid Các Hũ Tài Chính & Mục Tiêu Con */}
+        {/* 3. Grid Các Mục Tiêu Tiết Kiệm Lớn & Mục Tiêu Con */}
         <div>
           <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
             <h4 className="text-sm font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-              <PieChart className="w-4 h-4 text-amber-500" /> Các Hũ Tài Chính Của Bạn ({jars.length} hũ)
+              <PieChart className="w-4 h-4 text-amber-500" /> Các Mục Tiêu Tiết Kiệm ({savingsJars.length} mục tiêu lớn)
             </h4>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               {jars.length >= 2 && (
                 <button
                   type="button"
@@ -617,18 +651,30 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
               <button
                 type="button"
                 onClick={() => {
+                  const defaultBigGoal = tetJar || savingsJars[0] || jars[0]
+                  if (!defaultBigGoal) return
+                  setEditingSubGoal(null)
+                  setSubGoalModalJar(defaultBigGoal)
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900/60 rounded-lg border border-amber-200/80 dark:border-amber-800/60 transition cursor-pointer"
+              >
+                <Plus className="w-3 h-3" /> Tách mục tiêu con
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   setEditingJar(null)
                   setIsJarEditorOpen(true)
                 }}
                 className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 rounded-lg border border-emerald-200/80 dark:border-emerald-800/60 transition cursor-pointer"
               >
-                <Plus className="w-3 h-3" /> Tạo hũ mới
+                <Plus className="w-3 h-3" /> Tạo mục tiêu lớn
               </button>
             </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {jars.map((jar) => {
+            {savingsJars.map((jar) => {
               const achieved = jar.effective_achieved_amount ?? jar.current_balance
               const subDoneAmt = jar.sub_goals_completed_amount ?? 0
               const canDelete = jar.jar_type !== 'TET' && jar.jar_type !== 'LIVING'
@@ -849,6 +895,8 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
               })}
             </div>
           </div>
+        )}
+          </>
         )}
       </div>
 
@@ -1439,6 +1487,7 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
       <SubGoalFormModal
         isOpen={Boolean(subGoalModalJar)}
         jar={subGoalModalJar}
+        jars={savingsJars}
         editingSubGoal={editingSubGoal}
         onClose={() => {
           setSubGoalModalJar(null)

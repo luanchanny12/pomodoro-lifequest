@@ -188,3 +188,100 @@ def test_sub_goal_idor_protection(owner_auth, other_auth):
 
     r_del = client.delete(f"/api/finance/sub-goals/{sg['id']}", headers=other_auth["headers"])
     assert r_del.status_code == 403
+
+
+def test_custom_big_goal_sub_goal_move_and_daily_cashflow(owner_auth, other_auth):
+    """Tạo mục tiêu lớn (Piano), tách & chuyển mục tiêu con giữa các hũ, và kiểm tra Thu-Chi hằng ngày."""
+    headers = owner_auth["headers"]
+    jars_res = client.get("/api/finance/jars", headers=headers)
+    assert jars_res.status_code == 200
+    tet_jar = next(j for j in jars_res.json() if j["jar_type"] == "TET")
+
+    # 1. Tạo mục tiêu lớn mới: Góp tiền mua Piano 10tr
+    piano_res = client.post(
+        "/api/finance/jars",
+        headers=headers,
+        json={
+            "name": "Góp tiền mua Piano",
+            "jar_type": "CUSTOM",
+            "target_amount": 10000000,
+            "current_balance": 0,
+            "icon": "🎹",
+        },
+    )
+    assert piano_res.status_code == 200
+    piano_jar = piano_res.json()
+
+    # 2. Tách mục tiêu con vào hũ Piano rồi thử chuyển sang hũ TET bằng PUT jar_id
+    sg_res = client.post(
+        f"/api/finance/jars/{piano_jar['id']}/sub-goals",
+        headers=headers,
+        json={"title": "Tiết kiệm đợt 1 mua đàn", "target_amount": 3500000, "icon": "🎹"},
+    )
+    assert sg_res.status_code == 201
+    sg_id = sg_res.json()["id"]
+
+    move_res = client.put(
+        f"/api/finance/sub-goals/{sg_id}",
+        headers=headers,
+        json={"jar_id": tet_jar["id"]},
+    )
+    assert move_res.status_code == 200
+    assert move_res.json()["jar_id"] == tet_jar["id"]
+
+    # Chặn chuyển sub-goal sang hũ của người dùng khác (403)
+    other_jars = client.get("/api/finance/jars", headers=other_auth["headers"]).json()
+    cross_move = client.put(
+        f"/api/finance/sub-goals/{sg_id}",
+        headers=headers,
+        json={"jar_id": other_jars[0]["id"]},
+    )
+    assert cross_move.status_code == 403
+
+    # 3. Ghi Thu Nhập (300k) & Chi Tiêu hằng ngày (allow_negative=True dù hũ LIVING <= 0)
+    living_jar = next(j for j in jars_res.json() if j["jar_type"] == "LIVING")
+    client.put(
+        f"/api/finance/jars/{living_jar['id']}",
+        headers=headers,
+        json={"current_balance": 0},
+    )
+
+    # Chi tiêu allow_negative=True trên hũ LIVING đang 0đ -> thành công
+    exp_res = client.post(
+        "/api/finance/expense",
+        headers=headers,
+        json={
+            "jar_id": living_jar["id"],
+            "amount": 55000,
+            "category": "an_uong",
+            "description": "Cơm trưa + trà đá",
+            "allow_negative": True,
+        },
+    )
+    assert exp_res.status_code == 200
+    assert exp_res.json()["jar"]["current_balance"] == -55000
+
+    # Ghi Thu Nhập 300k qua /api/finance/income
+    inc_res = client.post(
+        "/api/finance/income",
+        headers=headers,
+        json={
+            "jar_id": living_jar["id"],
+            "amount": 300000,
+            "category": "thu_nhap",
+            "description": "Chạy xe buổi trưa",
+        },
+    )
+    assert inc_res.status_code == 200
+    assert inc_res.json()["jar"]["current_balance"] == 245000
+
+    # Kiểm tra tổng hợp GET /api/finance/daily-cashflow
+    cf_res = client.get("/api/finance/daily-cashflow", headers=headers)
+    assert cf_res.status_code == 200
+    cf = cf_res.json()
+    assert cf["today_income"] >= 300000
+    assert cf["today_expense"] >= 55000
+    assert cf["today_net"] == cf["today_income"] - cf["today_expense"]
+    descs = [t["description"] for t in cf["transactions"]]
+    assert "Chạy xe buổi trưa" in descs
+    assert "Cơm trưa + trà đá" in descs

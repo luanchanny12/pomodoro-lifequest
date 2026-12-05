@@ -26,7 +26,9 @@ from app.schemas import (
     FinancialSubGoalResponse,
     JarTransferRequest,
     JarTransactionCreate,
+    DailyIncomeRequest,
     JarTransactionResponse,
+    DailyCashflowResponse,
     GigDepositRequest,
     GigDepositResponse,
     JarTemplateApplyRequest,
@@ -338,7 +340,7 @@ def _format_plan_response(plan: TetEarningPlan, db: Session, user_id: Optional[i
     # Tính thu nhập kiếm được hôm nay
     tx_query = db.query(func.coalesce(func.sum(JarTransaction.amount), 0.0)).filter(
         JarTransaction.user_id == user_id if user_id else JarTransaction.user_id.is_(None),
-        JarTransaction.transaction_type == "INCOME_GIG",
+        JarTransaction.transaction_type.in_(["INCOME_GIG", "INCOME"]),
         func.date(JarTransaction.transaction_time) == today,
     )
     today_earned = round(float(tx_query.scalar() or 0.0), 0)
@@ -628,6 +630,13 @@ def update_sub_goal(
         raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu con!")
     _verify_resource_ownership(sg, user)
 
+    if payload.jar_id is not None and payload.jar_id != sg.jar_id:
+        target_jar = db.query(FinancialJar).filter(FinancialJar.id == payload.jar_id).first()
+        if not target_jar:
+            raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu lớn đích!")
+        _verify_resource_ownership(target_jar, user)
+        sg.jar_id = target_jar.id
+
     if payload.title is not None:
         clean_title = payload.title.strip()
         if not clean_title:
@@ -828,10 +837,32 @@ def transfer_between_jars(
 
 # --- 2. TRANSACTIONS & FAST EXPENSE / GIG DEPOSIT ---
 
+def _format_tx_list(db: Session, txs: List[JarTransaction]) -> List[JarTransactionResponse]:
+    jar_ids = {t.jar_id for t in txs if t.jar_id}
+    jars_map = {j.id: j.name for j in db.query(FinancialJar).filter(FinancialJar.id.in_(jar_ids)).all()} if jar_ids else {}
+    return [
+        JarTransactionResponse(
+            id=t.id,
+            jar_id=t.jar_id,
+            jar_name=jars_map.get(t.jar_id, "Hũ chung"),
+            amount=round(float(t.amount), 0),
+            transaction_type=t.transaction_type,
+            category=t.category,
+            description=t.description,
+            transaction_time=t.transaction_time,
+            created_at=t.created_at,
+        )
+        for t in txs
+    ]
+
+
 @router.get("/transactions", response_model=List[JarTransactionResponse])
 def get_transactions(
     jar_id: Optional[int] = None,
     category: Optional[str] = None,
+    start_date: Optional[datetime.date] = None,
+    end_date: Optional[datetime.date] = None,
+    transaction_type: Optional[str] = None,
     limit: int = Query(50, ge=1, le=200),
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_current_user_optional),
@@ -850,27 +881,120 @@ def get_transactions(
         query = query.filter(JarTransaction.jar_id == jar_id)
     if category:
         query = query.filter(JarTransaction.category == category)
+    if start_date:
+        query = query.filter(func.date(JarTransaction.transaction_time) >= start_date)
+    if end_date:
+        query = query.filter(func.date(JarTransaction.transaction_time) <= end_date)
+    if transaction_type:
+        query = query.filter(JarTransaction.transaction_type == transaction_type)
 
-    txs = query.order_by(desc(JarTransaction.transaction_time)).limit(limit).all()
+    txs = query.order_by(desc(JarTransaction.transaction_time), desc(JarTransaction.id)).limit(limit).all()
+    return _format_tx_list(db, txs)
 
-    # Pre-fetch jar names
-    jar_ids = {t.jar_id for t in txs if t.jar_id}
-    jars_map = {j.id: j.name for j in db.query(FinancialJar).filter(FinancialJar.id.in_(jar_ids)).all()} if jar_ids else {}
 
-    result = []
-    for t in txs:
-        result.append(JarTransactionResponse(
-            id=t.id,
-            jar_id=t.jar_id,
-            jar_name=jars_map.get(t.jar_id, "Hũ chung"),
-            amount=round(float(t.amount), 0),
-            transaction_type=t.transaction_type,
-            category=t.category,
-            description=t.description,
-            transaction_time=t.transaction_time,
-            created_at=t.created_at,
-        ))
-    return result
+@router.get("/daily-cashflow", response_model=DailyCashflowResponse)
+def get_daily_cashflow(
+    target_date: Optional[datetime.date] = None,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Tổng hợp dòng tiền Thu - Chi theo ngày cho mục Quản lý Chi Tiêu Hằng Ngày."""
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+    ref_date = target_date or vn_today()
+
+    jars = _get_or_create_default_jars(db, user_id)
+    living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+
+    txs = (
+        db.query(JarTransaction)
+        .filter(
+            JarTransaction.user_id == user_id if user_id else JarTransaction.user_id.is_(None),
+            func.date(JarTransaction.transaction_time) == ref_date,
+        )
+        .order_by(desc(JarTransaction.transaction_time), desc(JarTransaction.id))
+        .all()
+    )
+
+    today_income = round(
+        sum(float(t.amount) for t in txs if float(t.amount or 0) > 0 and t.transaction_type in ("INCOME", "INCOME_GIG")),
+        0,
+    )
+    today_expense = round(
+        sum(abs(float(t.amount)) for t in txs if float(t.amount or 0) < 0 and t.transaction_type == "EXPENSE"),
+        0,
+    )
+    today_net = round(today_income - today_expense, 0)
+
+    return DailyCashflowResponse(
+        date=ref_date.isoformat(),
+        today_income=today_income,
+        today_expense=today_expense,
+        today_net=today_net,
+        living_jar_id=living_jar.id if living_jar else None,
+        living_jar_balance=round(float(living_jar.current_balance or 0), 0) if living_jar else 0.0,
+        transactions=_format_tx_list(db, txs),
+    )
+
+
+@router.post("/income")
+def log_daily_income(
+    payload: DailyIncomeRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Ghi nhận một khoản thu nhập hằng ngày (lương, chạy xe, freelance...) vào hũ chỉ định hoặc Hũ Sinh Hoạt."""
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+
+    income_amount = _validate_positive_money(payload.amount, "Số tiền thu nhập")
+    if payload.description and len(payload.description.strip()) > 255:
+        raise HTTPException(status_code=400, detail="Nội dung thu nhập không được vượt quá 255 ký tự!")
+
+    target_jar = None
+    if payload.jar_id:
+        target_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == payload.jar_id).first()
+        if not target_jar:
+            raise HTTPException(status_code=404, detail="Không tìm thấy hũ tài chính đã chọn!")
+        _verify_resource_ownership(target_jar, user)
+    else:
+        jars = _get_or_create_default_jars(db, user_id)
+        target_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+
+    if not target_jar:
+        raise HTTPException(status_code=400, detail="Chưa có hũ tài chính nào để ghi nhận thu nhập!")
+
+    now = payload.transaction_time or vn_now()
+    target_jar.current_balance = round(float(target_jar.current_balance or 0) + income_amount, 0)
+    target_jar.updated_at = now
+
+    desc_text = (payload.description or "").strip() or f"Thu nhập vào {target_jar.name}"
+    tx = JarTransaction(
+        jar_id=target_jar.id,
+        user_id=user_id,
+        amount=income_amount,
+        transaction_type="INCOME",
+        category=payload.category or "thu_nhap",
+        description=desc_text,
+        transaction_time=now,
+    )
+    db.add(tx)
+    db.commit()
+    db.refresh(tx)
+    db.refresh(target_jar)
+
+    return {
+        "status": "success",
+        "transaction": {
+            "id": tx.id,
+            "amount": tx.amount,
+            "category": tx.category,
+            "description": tx.description,
+            "time": tx.transaction_time.isoformat() if tx.transaction_time else vn_now().isoformat(),
+        },
+        "jar": _format_jar_response(target_jar),
+        "advice": f"Đã ghi nhận +{income_amount:,.0f}đ ({desc_text}) vào {target_jar.name}!",
+    }
 
 
 @router.post("/expense")
@@ -895,51 +1019,45 @@ def log_fast_expense(
     if payload.description and len(payload.description.strip()) > 255:
         raise HTTPException(status_code=400, detail="Nội dung chi tiêu không được vượt quá 255 ký tự!")
 
-    # Tìm jar mục tiêu
     target_jar = None
     if payload.jar_id:
-        target_jar = db.query(FinancialJar).filter(FinancialJar.id == payload.jar_id).first()
+        target_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == payload.jar_id).first()
         if target_jar:
             _verify_resource_ownership(target_jar, user)
         else:
             raise HTTPException(status_code=404, detail="Không tìm thấy hũ tài chính đã chọn!")
 
     if not target_jar:
-        # 1. Tìm Hũ Sinh Hoạt (LIVING) của user
-        target_jar = db.query(FinancialJar).filter(
+        target_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(
             FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None),
             FinancialJar.jar_type == "LIVING"
         ).first()
 
     if not target_jar:
-        # 2. Tìm bất kỳ hũ nào thuộc sở hữu của user
-        target_jar = db.query(FinancialJar).filter(
+        target_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(
             FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None)
         ).first()
 
     if not target_jar:
-        # 3. Khởi tạo bộ hũ chuẩn nếu chưa có
         jars = _get_or_create_default_jars(db, user_id)
         target_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
 
     if not target_jar:
         raise HTTPException(status_code=400, detail="Chưa có hũ tài chính nào để trừ chi tiêu. Vui lòng tạo hũ trước!")
 
-    # Chặn chi tiêu khi hũ không có tiền hoặc số dư không đủ
     current_bal = round(float(target_jar.current_balance or 0), 0)
-    if current_bal <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Hũ '{target_jar.name}' hiện đang có 0đ (hết tiền), bạn không thể ghi nhận chi tiêu từ hũ này! Vui lòng nạp thêm tiền hoặc chọn hũ khác có số dư khả dụng."
-        )
+    if not payload.allow_negative:
+        if current_bal <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Hũ '{target_jar.name}' hiện đang có 0đ (hết tiền), bạn không thể ghi nhận chi tiêu từ hũ này! Vui lòng nạp thêm tiền hoặc chọn hũ khác có số dư khả dụng."
+            )
+        if current_bal < expense_amount:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Số dư trong hũ '{target_jar.name}' chỉ còn {current_bal:,.0f}đ, không đủ để chi khoản {expense_amount:,.0f}đ! Bạn chỉ có thể chi tối đa {current_bal:,.0f}đ."
+            )
 
-    if current_bal < expense_amount:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Số dư trong hũ '{target_jar.name}' chỉ còn {current_bal:,.0f}đ, không đủ để chi khoản {expense_amount:,.0f}đ! Bạn chỉ có thể chi tối đa {current_bal:,.0f}đ."
-        )
-
-    # Trừ số dư hợp lệ
     target_jar.current_balance = round(current_bal - expense_amount, 0)
     target_jar.updated_at = vn_now()
 

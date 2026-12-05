@@ -17,10 +17,12 @@ import {
   type FinancialJar,
   type FinancialSubGoal,
 } from '@/services/focusService'
+import { parseVietnameseMoney } from '@/utils/moneyUtils'
 
-const SUBGOAL_ICONS = ['🎯', '📽️', '👕', '🎁', '🧧', '💻', '📱', '🛵', '✈️', '📚', '🏠', '💍']
-const JAR_ICONS = ['🏺', '🧧', '🍲', '💻', '🛡️', '🎯', '✈️', '🚗', '🏠', '💎']
+const SUBGOAL_ICONS = ['🎯', '📽️', '👕', '🎁', '🧧', '💻', '📱', '🎹', '🎸', '🚲', '🛵', '✈️', '📚', '🏠']
+const JAR_ICONS = ['🏺', '🧧', '🎹', '🎸', '💻', '🛡️', '🎯', '✈️', '🚗', '🚲', '🏠', '💎']
 const JAR_COLORS = ['#EF4444', '#F59E0B', '#10B981', '#3B82F6', '#8B5CF6', '#EC4899', '#06B6D4']
+const QUICK_AMOUNTS = ['500k', '1tr', '2tr', '3tr5', '5tr']
 
 interface SubGoalListProps {
   jar: FinancialJar
@@ -208,6 +210,7 @@ export const JarSubGoalsSection: React.FC<SubGoalListProps> = ({
 interface SubGoalModalProps {
   isOpen: boolean
   jar: FinancialJar | null
+  jars?: FinancialJar[]
   editingSubGoal: FinancialSubGoal | null
   onClose: () => void
   onSaved: () => void
@@ -216,10 +219,12 @@ interface SubGoalModalProps {
 export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
   isOpen,
   jar,
+  jars = [],
   editingSubGoal,
   onClose,
   onSaved,
 }) => {
+  const [selectedJarId, setSelectedJarId] = useState<number>(0)
   const [title, setTitle] = useState('')
   const [targetAmount, setTargetAmount] = useState('')
   const [savedAmount, setSavedAmount] = useState('0')
@@ -228,8 +233,12 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
   const [isCompleted, setIsCompleted] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
+  const availableJars = jars.length > 0 ? jars : jar ? [jar] : []
+
   useEffect(() => {
     if (!isOpen) return
+    const initialJarId = editingSubGoal?.jar_id || jar?.id || jars[0]?.id || 0
+    setSelectedJarId(initialJarId)
     if (editingSubGoal) {
       setTitle(editingSubGoal.title)
       setTargetAmount(String(editingSubGoal.target_amount))
@@ -245,47 +254,58 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
       setNote('')
       setIsCompleted(false)
     }
-  }, [isOpen, editingSubGoal])
+  }, [isOpen, editingSubGoal, jar, jars])
 
-  if (!isOpen || !jar) return null
+  if (!isOpen || (!jar && availableJars.length === 0)) return null
 
-  const unallocated = Math.max(0, jar.unallocated_target_amount ?? 0)
+  const activeParentJar =
+    availableJars.find((j) => j.id === selectedJarId) || jar || availableJars[0]
+  const unallocated = Math.max(0, activeParentJar?.unallocated_target_amount ?? 0)
+  const parsedTargetPreview = parseVietnameseMoney(targetAmount)
+  const parsedSavedPreview = parseVietnameseMoney(savedAmount)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    const targetVal = parseFloat(targetAmount.replace(/,/g, ''))
-    const savedVal = parseFloat(savedAmount.replace(/,/g, '') || '0')
+    const targetVal = parseVietnameseMoney(targetAmount)
+    const savedVal = savedAmount.trim() ? parseVietnameseMoney(savedAmount) : 0
     if (!title.trim()) {
       toast.error('Vui lòng nhập tên mục tiêu con!')
       return
     }
-    if (isNaN(targetVal) || targetVal <= 0) {
-      toast.error('Số tiền mục tiêu con phải lớn hơn 0đ!')
+    if (!Number.isFinite(targetVal) || targetVal <= 0) {
+      toast.error('Số tiền mục tiêu không hợp lệ (ví dụ: 3500000, 3tr5, 500k)!')
+      return
+    }
+    const targetJarId = activeParentJar?.id || jar?.id
+    if (!targetJarId) {
+      toast.error('Vui lòng chọn mục tiêu lớn!')
       return
     }
 
     setSubmitting(true)
     try {
+      const safeSaved = Number.isFinite(savedVal) ? Math.max(0, savedVal) : 0
       if (editingSubGoal) {
         await focusService.updateSubGoal(editingSubGoal.id, {
+          jar_id: targetJarId,
           title: title.trim(),
           target_amount: targetVal,
-          saved_amount: isNaN(savedVal) ? 0 : Math.max(0, savedVal),
+          saved_amount: safeSaved,
           is_completed: isCompleted,
           icon,
           note: note.trim() || undefined,
         })
         toast.success(`Đã cập nhật mục tiêu con "${title.trim()}"!`)
       } else {
-        await focusService.createSubGoal(jar.id, {
+        await focusService.createSubGoal(targetJarId, {
           title: title.trim(),
           target_amount: targetVal,
-          saved_amount: isCompleted ? targetVal : isNaN(savedVal) ? 0 : Math.max(0, savedVal),
+          saved_amount: isCompleted ? targetVal : safeSaved,
           is_completed: isCompleted,
           icon,
           note: note.trim() || undefined,
         })
-        toast.success(`Đã tách mục tiêu con "${title.trim()}" trong ${jar.name}!`)
+        toast.success(`Đã tách mục tiêu con "${title.trim()}" trong ${activeParentJar.name}!`)
       }
       onSaved()
       onClose()
@@ -298,24 +318,43 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-      <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+      <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
           <div>
             <h3 className="text-base font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-amber-500" />
-              {editingSubGoal ? 'Sửa Mục Tiêu Con' : `Tách Mục Tiêu Con — ${jar.name}`}
+              {editingSubGoal ? 'Sửa Mục Tiêu Con' : 'Tách Mục Tiêu Con Mới'}
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Tổng hũ cha: {jar.target_amount.toLocaleString('vi-VN')}đ • Chưa chia:{' '}
+              {activeParentJar.name}: {activeParentJar.target_amount.toLocaleString('vi-VN')}đ • Chưa chia:{' '}
               {unallocated.toLocaleString('vi-VN')}đ
             </p>
           </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-600 cursor-pointer">
             ✕
           </button>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
+          {availableJars.length > 0 && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Thuộc mục tiêu lớn (Hũ cha)
+              </label>
+              <select
+                value={activeParentJar.id}
+                onChange={(e) => setSelectedJarId(Number(e.target.value))}
+                className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                {availableJars.map((j) => (
+                  <option key={j.id} value={j.id}>
+                    {j.icon} {j.name} (Mục tiêu: {j.target_amount.toLocaleString('vi-VN')}đ)
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
               Biểu tượng
@@ -346,7 +385,7 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="Ví dụ: Mua máy chiếu, Quần áo Tết, Lì xì..."
+              placeholder="Ví dụ: Mua máy chiếu, Mua đàn Piano, Quần áo Tết..."
               required
               className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
@@ -355,7 +394,7 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Số tiền cần cho mục tiêu này (VNĐ)
+                Số tiền cần (hỗ trợ: 3tr5, 500k, 3500000)
               </label>
               {!editingSubGoal && unallocated > 0 && (
                 <button
@@ -368,14 +407,33 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
               )}
             </div>
             <input
-              type="number"
-              step="10000"
+              type="text"
+              inputMode="decimal"
               value={targetAmount}
               onChange={(e) => setTargetAmount(e.target.value)}
-              placeholder="3500000"
+              placeholder="Ví dụ: 3tr5 hoặc 3500000"
               required
               className="w-full px-3 py-2 text-base font-bold font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
+            <div className="mt-1.5 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex flex-wrap gap-1">
+                {QUICK_AMOUNTS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setTargetAmount(preset)}
+                    className="px-2 py-0.5 text-[10px] font-semibold rounded bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/60 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 cursor-pointer"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              {Number.isFinite(parsedTargetPreview) && parsedTargetPreview > 0 && (
+                <span className="text-[11px] font-mono font-bold text-blue-600 dark:text-blue-400">
+                  = {parsedTargetPreview.toLocaleString('vi-VN')}đ
+                </span>
+              )}
+            </div>
           </div>
 
           <label className="flex items-start gap-2.5 p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/20 cursor-pointer">
@@ -385,8 +443,8 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
               onChange={(e) => {
                 const checked = e.target.checked
                 setIsCompleted(checked)
-                if (checked && targetAmount) {
-                  setSavedAmount(targetAmount)
+                if (checked && Number.isFinite(parsedTargetPreview) && parsedTargetPreview > 0) {
+                  setSavedAmount(String(parsedTargetPreview))
                 }
               }}
               className="mt-0.5 w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"
@@ -396,22 +454,29 @@ export const SubGoalFormModal: React.FC<SubGoalModalProps> = ({
                 Đã tích lũy & hoàn thành xong từ trước
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
-                Tự động tính 100% mục tiêu này vào tổng tiến độ của {jar.name} mà không trừ tiền mặt hiện có.
+                Tự động tính 100% mục tiêu này vào tổng tiến độ của {activeParentJar.name} mà không trừ tiền mặt hiện có.
               </span>
             </div>
           </label>
 
           {!isCompleted && (
             <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Số tiền đã tích riêng cho mục tiêu này (tuỳ chọn)
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Số tiền đã tích riêng cho mục tiêu này (tuỳ chọn)
+                </label>
+                {Number.isFinite(parsedSavedPreview) && parsedSavedPreview > 0 && (
+                  <span className="text-[10px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                    = {parsedSavedPreview.toLocaleString('vi-VN')}đ
+                  </span>
+                )}
+              </div>
               <input
-                type="number"
-                step="10000"
+                type="text"
+                inputMode="decimal"
                 value={savedAmount}
                 onChange={(e) => setSavedAmount(e.target.value)}
-                placeholder="0"
+                placeholder="0 hoặc 500k"
                 className="w-full px-3 py-1.5 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
               />
             </div>
@@ -495,16 +560,19 @@ export const JarEditorModal: React.FC<JarEditorModalProps> = ({
 
   if (!isOpen) return null
 
+  const parsedTarget = parseVietnameseMoney(targetAmount)
+  const parsedBalance = currentBalance.trim() ? parseVietnameseMoney(currentBalance) : 0
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    const target = parseFloat(targetAmount.replace(/,/g, '') || '0')
-    const bal = parseFloat(currentBalance.replace(/,/g, '') || '0')
+    const target = Number.isFinite(parsedTarget) ? parsedTarget : NaN
+    const bal = currentBalance.trim() ? parsedBalance : 0
     if (!name.trim()) {
-      toast.error('Vui lòng nhập tên hũ tài chính!')
+      toast.error('Vui lòng nhập tên mục tiêu lớn!')
       return
     }
-    if (target < 0 || bal < 0) {
-      toast.error('Số tiền mục tiêu và số dư không được là số âm!')
+    if (!Number.isFinite(target) || target < 0 || !Number.isFinite(bal) || bal < 0) {
+      toast.error('Số tiền mục tiêu và số dư không hợp lệ (ví dụ: 10tr, 15tr, 3tr5)!')
       return
     }
 
@@ -519,7 +587,7 @@ export const JarEditorModal: React.FC<JarEditorModalProps> = ({
           color,
           note: note.trim() || undefined,
         })
-        toast.success(`Đã cập nhật hũ "${name.trim()}"!`)
+        toast.success(`Đã cập nhật mục tiêu "${name.trim()}"!`)
       } else {
         await focusService.createFinancialJar({
           name: name.trim(),
@@ -530,12 +598,12 @@ export const JarEditorModal: React.FC<JarEditorModalProps> = ({
           color,
           note: note.trim() || undefined,
         })
-        toast.success(`Đã tạo hũ mới "${name.trim()}"!`)
+        toast.success(`Đã tạo mục tiêu lớn "${name.trim()}"!`)
       }
       onSaved()
       onClose()
     } catch (err: any) {
-      toast.error(err?.response?.data?.detail || err?.message || 'Lỗi khi lưu hũ tài chính!')
+      toast.error(err?.response?.data?.detail || err?.message || 'Lỗi khi lưu mục tiêu lớn!')
     } finally {
       setSubmitting(false)
     }
@@ -546,9 +614,9 @@ export const JarEditorModal: React.FC<JarEditorModalProps> = ({
       <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-6 space-y-4">
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
           <h3 className="text-base font-bold text-slate-800 dark:text-slate-100">
-            {editingJar ? `Chỉnh Sửa Hũ: ${editingJar.name}` : 'Tạo Hũ Tài Chính Riêng Mới'}
+            {editingJar ? `Chỉnh Sửa Mục Tiêu: ${editingJar.name}` : 'Tạo Mục Tiêu Lớn Mới'}
           </h3>
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-600 cursor-pointer">
             ✕
           </button>
         </div>
@@ -556,13 +624,13 @@ export const JarEditorModal: React.FC<JarEditorModalProps> = ({
         <form onSubmit={handleSubmit} className="space-y-3.5">
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-              Tên hũ
+              Tên mục tiêu lớn (Hũ tiết kiệm)
             </label>
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Ví dụ: Quỹ Mua Máy Chiếu, Quỹ Du Lịch..."
+              placeholder="Ví dụ: Góp tiền mua Piano, Quỹ Tiêu Tết 15tr, Mua Laptop..."
               required
               className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
             />
@@ -571,27 +639,39 @@ export const JarEditorModal: React.FC<JarEditorModalProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Mục tiêu (VNĐ)
+                Mục tiêu (VD: 10tr)
               </label>
               <input
-                type="number"
-                step="50000"
+                type="text"
+                inputMode="decimal"
                 value={targetAmount}
                 onChange={(e) => setTargetAmount(e.target.value)}
+                placeholder="10tr hoặc 10000000"
                 className="w-full px-3 py-2 text-sm font-bold font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
               />
+              {Number.isFinite(parsedTarget) && parsedTarget > 0 && (
+                <span className="text-[10px] font-mono text-blue-600 dark:text-blue-400">
+                  = {parsedTarget.toLocaleString('vi-VN')}đ
+                </span>
+              )}
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Số dư tiền mặt (VNĐ)
+                Đã có sẵn (VNĐ)
               </label>
               <input
-                type="number"
-                step="10000"
+                type="text"
+                inputMode="decimal"
                 value={currentBalance}
                 onChange={(e) => setCurrentBalance(e.target.value)}
+                placeholder="0 hoặc 500k"
                 className="w-full px-3 py-2 text-sm font-bold font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
               />
+              {Number.isFinite(parsedBalance) && parsedBalance > 0 && (
+                <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                  = {parsedBalance.toLocaleString('vi-VN')}đ
+                </span>
+              )}
             </div>
           </div>
 
@@ -695,11 +775,13 @@ export const JarTransferModal: React.FC<TransferModalProps> = ({
 
   if (!isOpen || jars.length < 2) return null
 
+  const parsedTransfer = parseVietnameseMoney(amount)
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    const amt = parseFloat(amount.replace(/,/g, ''))
-    if (isNaN(amt) || amt <= 0) {
-      toast.error('Số tiền chuyển phải lớn hơn 0đ!')
+    const amt = parsedTransfer
+    if (!Number.isFinite(amt) || amt <= 0) {
+      toast.error('Số tiền chuyển phải lớn hơn 0đ (VD: 500k, 1tr)!')
       return
     }
     if (fromId === toId) {
@@ -773,12 +855,19 @@ export const JarTransferModal: React.FC<TransferModalProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-              Số tiền chuyển (VNĐ)
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Số tiền chuyển (hỗ trợ: 500k, 1tr, 1000000)
+              </label>
+              {Number.isFinite(parsedTransfer) && parsedTransfer > 0 && (
+                <span className="text-[11px] font-mono font-bold text-blue-600 dark:text-blue-400">
+                  = {parsedTransfer.toLocaleString('vi-VN')}đ
+                </span>
+              )}
+            </div>
             <input
-              type="number"
-              step="10000"
+              type="text"
+              inputMode="decimal"
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               required
@@ -849,11 +938,13 @@ export const AllocateSubGoalModal: React.FC<AllocateModalProps> = ({
 
   if (!isOpen || !jar || !subGoal) return null
 
+  const parsedAlloc = parseVietnameseMoney(amount)
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    const amt = parseFloat(amount.replace(/,/g, ''))
-    if (isNaN(amt) || amt <= 0) {
-      toast.error('Số tiền phân bổ phải lớn hơn 0đ!')
+    const amt = parsedAlloc
+    if (!Number.isFinite(amt) || amt <= 0) {
+      toast.error('Số tiền phân bổ phải lớn hơn 0đ (VD: 500k, 1tr5)!')
       return
     }
     setSubmitting(true)
@@ -889,12 +980,19 @@ export const AllocateSubGoalModal: React.FC<AllocateModalProps> = ({
             </b>
           </p>
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-              Số tiền muốn phân bổ (VNĐ)
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Số tiền muốn phân bổ (VD: 500k, 1tr)
+              </label>
+              {Number.isFinite(parsedAlloc) && parsedAlloc > 0 && (
+                <span className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                  = {parsedAlloc.toLocaleString('vi-VN')}đ
+                </span>
+              )}
+            </div>
             <input
-              type="number"
-              step="10000"
+              type="text"
+              inputMode="decimal"
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               required

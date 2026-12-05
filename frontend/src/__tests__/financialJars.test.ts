@@ -6,6 +6,7 @@ import {
   rescheduleDeadlineItem,
 } from '@/components/pomodoro/DeadlineShared'
 import type { DeadlineItem } from '@/utils/deadlineUtils'
+import { parseVietnameseMoney } from '@/utils/moneyUtils'
 
 describe('Financial Jars & School Schedule Frontend Logic', () => {
   const sampleItems: DeadlineItem[] = [
@@ -147,5 +148,16 @@ describe('Financial Jars & School Schedule Frontend Logic', () => {
     expect(matched).toHaveLength(2)
     expect(matched[0].title).toContain('The Coffee House')
     expect(matched[1].title).toContain('gia sư')
+  })
+
+  it('parses Vietnamese money shorthand and formatted numbers accurately', () => {
+    expect(parseVietnameseMoney('3tr5')).toBe(3500000)
+    expect(parseVietnameseMoney('3.5tr')).toBe(3500000)
+    expect(parseVietnameseMoney('3,5tr')).toBe(3500000)
+    expect(parseVietnameseMoney('3.500.000')).toBe(3500000)
+    expect(parseVietnameseMoney('50k')).toBe(50000)
+    expect(parseVietnameseMoney('260000')).toBe(260000)
+    expect(Number.isNaN(parseVietnameseMoney(''))).toBe(true)
+    expect(Number.isNaN(parseVietnameseMoney('abc'))).toBe(true)
   })
 })
