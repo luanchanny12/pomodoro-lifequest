@@ -21,6 +21,7 @@ export interface DeadlineItem {
   time_range?: string
   room?: string
   schedule_id?: number
+  gig_shift_id?: number
   attendance_status?: 'pending' | 'attended' | 'absent' | 'cancelled'
   checked_in_at?: string | null
 }

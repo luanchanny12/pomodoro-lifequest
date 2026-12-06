@@ -48,6 +48,7 @@ import {
   SubGoalFormModal,
 } from './FinancialSubGoalsModals'
 import { DailyCashflowTab } from './DailyCashflowTab'
+import { GigShiftPlannerSection } from './GigShiftPlannerSection'
 
 interface Props {
   className?: string
@@ -61,7 +62,7 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
   const [schoolSchedules, setSchoolSchedules] = useState<SchoolScheduleItem[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
-  const [activeFinanceTab, setActiveFinanceTab] = useState<'goals' | 'daily'>('goals')
+  const [activeFinanceTab, setActiveFinanceTab] = useState<'goals' | 'shifts' | 'daily'>('goals')
 
   // Modals state
   const [isGigModalOpen, setIsGigModalOpen] = useState(false)
@@ -460,7 +461,7 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
         </div>
       </div>
 
-      {/* Segmented Tabs: Mục Tiêu Tiết Kiệm vs Chi Tiêu Hằng Ngày */}
+      {/* Segmented Tabs: Mục Tiêu Tiết Kiệm vs Lịch Ca Chạy vs Chi Tiêu Hằng Ngày */}
       <div className="px-5 pt-3 pb-1 border-b border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 flex flex-wrap gap-2">
         <button
           type="button"
@@ -472,6 +473,17 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
           }`}
         >
           <span>🎯 Mục Tiêu Tiết Kiệm & Mục Tiêu Con ({savingsJars.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveFinanceTab('shifts')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer ${
+            activeFinanceTab === 'shifts'
+              ? 'border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-900'
+              : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400'
+          }`}
+        >
+          <span>🛵 Lịch Ca Chạy Mục Tiêu</span>
         </button>
         <button
           type="button"
@@ -489,6 +501,13 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
       <div className="p-5 space-y-6">
         {activeFinanceTab === 'daily' ? (
           <DailyCashflowTab jars={jars} allTransactions={transactions} onRefresh={loadData} />
+        ) : activeFinanceTab === 'shifts' ? (
+          <GigShiftPlannerSection
+            jars={jars}
+            plan={plan}
+            schoolSchedules={schoolSchedules}
+            onRefresh={loadData}
+          />
         ) : (
           <>
         {/* 2. Target Countdown & Today Shift Progress */}

@@ -382,6 +382,35 @@ export interface DailyCashflowResponse {
   transactions: JarTransaction[]
 }
 
+export type GigShiftPurposeType = 'EXPENSE_EVENT' | 'SAVINGS_GOAL'
+
+export interface GigShiftPlan {
+  id: number
+  user_id?: number | null
+  shift_date: string
+  day_name: string
+  title: string
+  icon: string
+  start_time: string
+  end_time: string
+  target_amount: number
+  earned_amount: number
+  progress_percent: number
+  purpose_type: GigShiftPurposeType
+  linked_jar_id?: number | null
+  linked_jar_name?: string | null
+  linked_sub_goal_id?: number | null
+  linked_sub_goal_title?: string | null
+  linked_goal_progress_percent?: number | null
+  status: 'planned' | 'completed' | 'spent' | 'skipped'
+  is_expense_settled: boolean
+  note?: string | null
+  school_conflicts: string[]
+  completed_at?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
 export interface TetEarningPlan {
   id: number
   plan_name?: string
@@ -1231,6 +1260,67 @@ export const focusService = {
     const params: Record<string, string> = {}
     if (targetDate) params.target_date = targetDate
     const res = await api.get('/finance/daily-cashflow', { params })
+    return res.data
+  },
+
+  getGigShifts: async (startDate?: string, endDate?: string): Promise<GigShiftPlan[]> => {
+    const params: Record<string, string> = {}
+    if (startDate) params.start_date = startDate
+    if (endDate) params.end_date = endDate
+    const res = await api.get('/finance/gig-shifts', { params })
+    return res.data
+  },
+
+  createGigShift: async (data: {
+    shift_date: string
+    title: string
+    icon?: string
+    start_time?: string
+    end_time?: string
+    target_amount?: number
+    purpose_type?: GigShiftPurposeType
+    linked_jar_id?: number | null
+    linked_sub_goal_id?: number | null
+    auto_create_goal_title?: string
+    auto_create_goal_target?: number
+    auto_create_parent_jar_id?: number | null
+    note?: string
+  }): Promise<GigShiftPlan> => {
+    const res = await api.post('/finance/gig-shifts', data)
+    return res.data
+  },
+
+  updateGigShift: async (
+    shiftId: number,
+    data: Partial<GigShiftPlan>
+  ): Promise<GigShiftPlan> => {
+    const res = await api.put(`/finance/gig-shifts/${shiftId}`, data)
+    return res.data
+  },
+
+  deleteGigShift: async (shiftId: number): Promise<{ status: string; message: string }> => {
+    const res = await api.delete(`/finance/gig-shifts/${shiftId}`)
+    return res.data
+  },
+
+  completeGigShift: async (
+    shiftId: number,
+    data: {
+      earned_amount: number
+      surplus_destination_jar_id?: number | null
+      settle_expense_now?: boolean
+      note?: string
+    }
+  ): Promise<{ status: string; message: string; shift: GigShiftPlan }> => {
+    const res = await api.post(`/finance/gig-shifts/${shiftId}/complete`, data)
+    return res.data
+  },
+
+  settleGigShiftExpense: async (
+    shiftId: number,
+    data?: { spent_amount?: number; note?: string }
+  ): Promise<{ status: string; message: string; shift: GigShiftPlan }> => {
+    const res = await api.post(`/finance/gig-shifts/${shiftId}/settle-expense`, data || {})
     return res.data
   },
 

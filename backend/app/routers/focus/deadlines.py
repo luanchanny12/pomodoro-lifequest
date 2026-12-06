@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 logger = logging.getLogger(__name__)
 
 from app.database import get_db
-from app.models import StudyGoal, SchoolClassSchedule, SchoolClassAttendance, TetEarningPlan
+from app.models import StudyGoal, SchoolClassSchedule, SchoolClassAttendance, TetEarningPlan, GigShiftPlan
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional
 from app.routers.focus.common import _get_real_user, vn_today, get_active_deduped_q1_tasks
@@ -192,7 +192,43 @@ def get_deadlines(
                 })
             curr_d += timedelta(days=1)
 
-    # 6. Chiếu Ca làm việc / Ca kiếm tiền lên các ngày (chỉ khi user BẬT shift_enabled)
+    # 6. Chiếu Ca chạy theo mục tiêu từng ngày (GigShiftPlan) & Ca lặp mặc định (TetEarningPlan)
+    planned_shifts_q = db.query(GigShiftPlan).filter(
+        GigShiftPlan.shift_date >= date_window_start,
+        GigShiftPlan.shift_date <= date_window_end,
+        GigShiftPlan.status != "skipped",
+    )
+    if real_user:
+        planned_shifts_q = planned_shifts_q.filter(GigShiftPlan.user_id == real_user.id)
+    else:
+        planned_shifts_q = planned_shifts_q.filter(GigShiftPlan.user_id.is_(None))
+    planned_shifts = planned_shifts_q.order_by(GigShiftPlan.shift_date.asc(), GigShiftPlan.start_time.asc()).all()
+    planned_shift_dates = {sp.shift_date for sp in planned_shifts}
+
+    for sp in planned_shifts:
+        days_left = (sp.shift_date - today).days
+        target_txt = f" — Chỉ tiêu {int(sp.target_amount):,.0f}đ".replace(",", ".") if (sp.target_amount and sp.target_amount > 0) else ""
+        is_done = sp.status in ("completed", "spent")
+        status_note = f"Đã chốt +{int(sp.earned_amount):,.0f}đ".replace(",", ".") if is_done else "Chưa chốt ca"
+        deadlines.append({
+            "type": "gig_shift",
+            "id": f"gigplan_{sp.id}",
+            "gig_shift_id": sp.id,
+            "title": f"{sp.icon or '🛵'} {sp.title}{target_txt}",
+            "date": sp.shift_date.isoformat(),
+            "days_left": days_left,
+            "urgency": "past" if (is_done or days_left < 0) else ("today" if days_left == 0 else ("soon" if days_left <= 7 else "future")),
+            "current_hours": 0.0,
+            "target_hours": 4.0,
+            "progress_percent": 100.0 if is_done else (round(min(100.0, (sp.earned_amount / sp.target_amount) * 100.0), 1) if (sp.target_amount and sp.target_amount > 0) else 0.0),
+            "category": "Ca chạy mục tiêu",
+            "color": "#10B981",
+            "planet_type": "gig",
+            "notes": f"Giờ chạy: {sp.start_time} - {sp.end_time} | {status_note}" + (f" | {sp.note}" if sp.note else ""),
+            "quadrant": None,
+            "time_range": f"{sp.start_time} - {sp.end_time}",
+        })
+
     if tet_plan and tet_plan.is_active and getattr(tet_plan, "shift_enabled", False):
         limit_date = tet_plan.tet_date or date(2027, 2, 6)
         shift_title = getattr(tet_plan, "shift_name", None) or "Ca kiếm tiền"
@@ -201,6 +237,9 @@ def get_deadlines(
         home_t = getattr(tet_plan, "home_arrival_time", "15:00") or "15:00"
         curr_d = max(today - timedelta(days=3), date_window_start)
         while curr_d <= min(date_window_end, limit_date):
+            if curr_d in planned_shift_dates:
+                curr_d += timedelta(days=1)
+                continue
             days_left = (curr_d - today).days
             deadlines.append({
                 "type": "gig_shift",

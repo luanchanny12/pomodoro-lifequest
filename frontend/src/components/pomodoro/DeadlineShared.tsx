@@ -14,6 +14,7 @@ import { toast } from 'sonner'
 import { focusService } from '@/services/focusService'
 import { notificationService } from '@/services/notificationService'
 import { formatSafeDate } from '@/utils/dateUtils'
+import { parseVietnameseMoney } from '@/utils/moneyUtils'
 import {
   getLocalTodayYmd,
   type DeadlineItem,
@@ -220,6 +221,23 @@ export async function deleteDeadlineItem(item: DeadlineItem): Promise<void> {
     return
   }
 
+  const shiftId =
+    item.gig_shift_id ||
+    (String(item.id).startsWith('gigplan_')
+      ? Number(String(item.id).replace('gigplan_', ''))
+      : 0)
+  if (item.type === 'gig_shift' && !isNaN(shiftId) && shiftId > 0) {
+    try {
+      if (typeof focusService.deleteGigShift === 'function') {
+        await focusService.deleteGigShift(shiftId)
+      }
+    } catch (err) {
+      console.warn('API error deleting gig shift, marked deleted locally:', err)
+    }
+    toast.success(`🗑️ Đã xóa ca chạy "${item.title}"!`)
+    return
+  }
+
   toast.success(`🗑️ Đã xóa "${item.title}" khỏi lịch!`)
 }
 
@@ -282,7 +300,7 @@ interface DeadlineQuickAddFormProps {
   onCancel?: () => void
   compact?: boolean
   initialDate?: string
-  initialItemKind?: 'goal' | 'task'
+  initialItemKind?: 'goal' | 'task' | 'gig'
 }
 
 export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
@@ -294,8 +312,11 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
 }) => {
   const [title, setTitle] = useState('')
   const [targetDate, setTargetDate] = useState(initialDate || getLocalTodayYmd())
-  const [itemKind, setItemKind] = useState<'goal' | 'task'>(initialItemKind || 'goal')
+  const [itemKind, setItemKind] = useState<'goal' | 'task' | 'gig'>(initialItemKind || 'goal')
   const [targetHours, setTargetHours] = useState('2')
+  const [gigStartTime, setGigStartTime] = useState('10:00')
+  const [gigEndTime, setGigEndTime] = useState('14:00')
+  const [gigTargetStr, setGigTargetStr] = useState('')
   const [notes, setNotes] = useState('')
   const [showNotesField, setShowNotesField] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -304,7 +325,11 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
     e.preventDefault()
     const cleanTitle = title.trim()
     if (!cleanTitle) {
-      toast.error('Vui lòng nhập tên deadline hoặc môn thi!')
+      toast.error(
+        itemKind === 'gig'
+          ? 'Vui lòng nhập mục đích ca chạy (VD: Đóng quỹ đá bóng 400k, Đi ăn cưới bạn)!'
+          : 'Vui lòng nhập tên deadline hoặc môn thi!'
+      )
       return
     }
     if (!targetDate) {
@@ -317,7 +342,24 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
       const parsedHours = Math.max(0.5, Math.min(500, Number(targetHours) || 2))
       const cleanNotes = notes.trim() || undefined
 
-      if (itemKind === 'goal') {
+      if (itemKind === 'gig') {
+        const parsedMoney = gigTargetStr.trim() ? parseVietnameseMoney(gigTargetStr) : 0
+        if (gigTargetStr.trim() && (!Number.isFinite(parsedMoney) || parsedMoney < 0)) {
+          toast.error('Số tiền mục tiêu không hợp lệ (VD: 400k, 1tr hoặc để trống)!')
+          return
+        }
+        const safeTarget = Number.isFinite(parsedMoney) && parsedMoney > 0 ? parsedMoney : 0
+        await focusService.createGigShift({
+          shift_date: targetDate,
+          title: cleanTitle,
+          icon: '🛵',
+          start_time: gigStartTime || '10:00',
+          end_time: gigEndTime || '14:00',
+          target_amount: safeTarget,
+          purpose_type: 'EXPENSE_EVENT',
+          note: cleanNotes,
+        })
+      } else if (itemKind === 'goal') {
         const isExam = cleanTitle.toLowerCase().includes('thi')
         await focusService.createGoal({
           title: cleanTitle,
@@ -339,11 +381,12 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
       toast.success(`📅 Đã lưu thành công "${cleanTitle}"!`)
       setTitle('')
       setNotes('')
+      setGigTargetStr('')
       await onCreated()
       if (onCancel) onCancel()
     } catch (err: unknown) {
       const message =
-        err instanceof Error ? err.message : 'Không thể thêm deadline mới'
+        err instanceof Error ? err.message : 'Không thể thêm mục mới'
       toast.error(message)
     } finally {
       setSubmitting(false)
@@ -398,7 +441,11 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
           type="text"
           value={title}
           onChange={(e) => setTitle(e.target.value)}
-          placeholder="VD: Lịch thi: Thương mại điện tử, Nộp đồ án..."
+          placeholder={
+            itemKind === 'gig'
+              ? 'VD: Đóng tiền quỹ đá bóng, Đi ăn cưới bạn...'
+              : 'VD: Lịch thi: Thương mại điện tử, Nộp đồ án...'
+          }
           maxLength={120}
           className="sm:col-span-6 w-full px-3 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-sm text-white placeholder-slate-400 focus:outline-none focus:border-amber-400"
         />
@@ -426,12 +473,40 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
             />
             <span className="text-xs text-slate-400 shrink-0">giờ</span>
           </div>
+        ) : itemKind === 'gig' ? (
+          <input
+            type="text"
+            value={gigTargetStr}
+            onChange={(e) => setGigTargetStr(e.target.value)}
+            placeholder="Mục tiêu (VD: 400k)"
+            aria-label="Số tiền mục tiêu ca chạy"
+            className="sm:col-span-3 w-full px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-sm text-emerald-200 placeholder-emerald-400/60 focus:outline-none focus:border-emerald-400"
+          />
         ) : (
           <div className="sm:col-span-3 flex items-center px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 font-medium">
             ⚡ Ma trận Ô 1
           </div>
         )}
       </div>
+
+      {itemKind === 'gig' && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-200">
+          <span className="text-slate-400">Khung giờ ca chạy:</span>
+          <input
+            type="time"
+            value={gigStartTime}
+            onChange={(e) => setGigStartTime(e.target.value)}
+            className="px-2 py-1 rounded-lg bg-slate-800 border border-slate-700 text-white"
+          />
+          <span>→</span>
+          <input
+            type="time"
+            value={gigEndTime}
+            onChange={(e) => setGigEndTime(e.target.value)}
+            className="px-2 py-1 rounded-lg bg-slate-800 border border-slate-700 text-white"
+          />
+        </div>
+      )}
 
       {showNotesField ? (
         <div>
@@ -456,7 +531,7 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={() => setItemKind('goal')}
@@ -478,6 +553,17 @@ export const DeadlineQuickAddForm: React.FC<DeadlineQuickAddFormProps> = ({
             }`}
           >
             ⚡ Việc Ô 1 làm ngay
+          </button>
+          <button
+            type="button"
+            onClick={() => setItemKind('gig')}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+              itemKind === 'gig'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50'
+                : 'bg-slate-800 text-slate-400 border border-slate-700 hover:text-slate-200'
+            }`}
+          >
+            🛵 Ca chạy kiếm tiền
           </button>
         </div>
 

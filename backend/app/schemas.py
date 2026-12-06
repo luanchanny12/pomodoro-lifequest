@@ -1362,6 +1362,75 @@ class GigDepositResponse(BaseModel):
     is_target_met: bool
 
 
+class GigShiftPlanCreate(BaseModel):
+    shift_date: datetime.date
+    title: str
+    icon: Optional[str] = "🛵"
+    start_time: str = "10:00"
+    end_time: str = "14:00"
+    target_amount: float = 0.0
+    purpose_type: str = "EXPENSE_EVENT"  # "EXPENSE_EVENT" | "SAVINGS_GOAL"
+    linked_jar_id: Optional[int] = None
+    linked_sub_goal_id: Optional[int] = None
+    auto_create_goal_title: Optional[str] = None
+    auto_create_goal_target: Optional[float] = None
+    auto_create_parent_jar_id: Optional[int] = None
+    note: Optional[str] = None
+
+
+class GigShiftPlanUpdate(BaseModel):
+    shift_date: Optional[datetime.date] = None
+    title: Optional[str] = None
+    icon: Optional[str] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    target_amount: Optional[float] = None
+    purpose_type: Optional[str] = None
+    linked_jar_id: Optional[int] = None
+    linked_sub_goal_id: Optional[int] = None
+    status: Optional[str] = None
+    note: Optional[str] = None
+
+
+class GigShiftCompleteRequest(BaseModel):
+    earned_amount: float
+    surplus_destination_jar_id: Optional[int] = None
+    settle_expense_now: bool = False
+    note: Optional[str] = None
+
+
+class GigShiftSettleExpenseRequest(BaseModel):
+    spent_amount: Optional[float] = None
+    note: Optional[str] = None
+
+
+class GigShiftPlanResponse(BaseModel):
+    id: int
+    user_id: Optional[int] = None
+    shift_date: datetime.date
+    day_name: str = ""
+    title: str
+    icon: str = "🛵"
+    start_time: str
+    end_time: str
+    target_amount: float = 0.0
+    earned_amount: float = 0.0
+    progress_percent: float = 0.0
+    purpose_type: str = "EXPENSE_EVENT"
+    linked_jar_id: Optional[int] = None
+    linked_jar_name: Optional[str] = None
+    linked_sub_goal_id: Optional[int] = None
+    linked_sub_goal_title: Optional[str] = None
+    linked_goal_progress_percent: Optional[float] = None
+    status: str = "planned"
+    is_expense_settled: bool = False
+    note: Optional[str] = None
+    school_conflicts: List[str] = []
+    completed_at: Optional[datetime.datetime] = None
+    created_at: Optional[datetime.datetime] = None
+    updated_at: Optional[datetime.datetime] = None
+
+
 class JarTemplateApplyRequest(BaseModel):
     template_type: str = "tet_gig"  # "tet_gig", "six_jars", "simple_three", "empty"
 

@@ -13,6 +13,7 @@ from app.models import (
     FinancialSubGoal,
     JarTransaction,
     TetEarningPlan,
+    GigShiftPlan,
     SchoolClassSchedule,
     SchoolClassAttendance,
 )
@@ -31,6 +32,11 @@ from app.schemas import (
     DailyCashflowResponse,
     GigDepositRequest,
     GigDepositResponse,
+    GigShiftPlanCreate,
+    GigShiftPlanUpdate,
+    GigShiftCompleteRequest,
+    GigShiftSettleExpenseRequest,
+    GigShiftPlanResponse,
     JarTemplateApplyRequest,
     TetEarningPlanUpdate,
     TetEarningPlanResponse,
@@ -1280,6 +1286,540 @@ def update_tet_plan(
     db.commit()
     db.refresh(plan)
     return _format_plan_response(plan, db, user_id)
+
+
+# --- 3B. PURPOSE-DRIVEN DAILY GIG SHIFTS (CA CHẠY THEO MỤC TIÊU TỪNG NGÀY) ---
+
+def _detect_school_conflicts_for_shift(
+    db: Session,
+    user_id: Optional[int],
+    shift_date: datetime.date,
+    start_time: str,
+    end_time: str,
+) -> List[str]:
+    from app.services.phenikaa_sync import is_class_scheduled_on_date
+
+    q = db.query(SchoolClassSchedule).filter(SchoolClassSchedule.is_active == True)
+    if user_id:
+        q = q.filter(SchoolClassSchedule.user_id == user_id)
+    else:
+        q = q.filter(SchoolClassSchedule.user_id.is_(None))
+
+    semester_start_date = datetime.date(2026, 11, 30)
+    conflicts: List[str] = []
+    s_start = (start_time or "10:00").strip()
+    s_end = (end_time or "14:00").strip()
+    for sc in q.all():
+        if getattr(sc, "start_date", None) is None and shift_date < semester_start_date:
+            continue
+        if not is_class_scheduled_on_date(sc, shift_date):
+            continue
+        c_start = (sc.start_time or "07:00").strip()
+        c_end = (sc.end_time or "09:40").strip()
+        if s_start < c_end and s_end > c_start:
+            room_txt = f", Phòng {sc.room}" if sc.room else ""
+            conflicts.append(f"Trùng lịch học: {sc.course_name} ({c_start} - {c_end}{room_txt})")
+    return conflicts
+
+
+def _format_gig_shift_response(
+    db: Session,
+    sp: GigShiftPlan,
+    jars_map: Optional[Dict[int, FinancialJar]] = None,
+    subs_map: Optional[Dict[int, FinancialSubGoal]] = None,
+) -> GigShiftPlanResponse:
+    dow = sp.shift_date.weekday() + 2
+    day_name = DAY_NAME_MAP.get(dow, f"Thứ {dow}")
+    target = round(float(sp.target_amount or 0), 0)
+    earned = round(float(sp.earned_amount or 0), 0)
+    if sp.status in ("completed", "spent") and target <= 0:
+        pct = 100.0
+    elif target > 0:
+        pct = round(min(100.0, max(0.0, (earned / target) * 100.0)), 1)
+    else:
+        pct = 0.0
+
+    linked_jar = (
+        jars_map.get(sp.linked_jar_id)
+        if jars_map is not None and sp.linked_jar_id
+        else (db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == sp.linked_jar_id).first() if sp.linked_jar_id else None)
+    )
+    linked_sub = (
+        subs_map.get(sp.linked_sub_goal_id)
+        if subs_map is not None and sp.linked_sub_goal_id
+        else (db.query(FinancialSubGoal).filter(FinancialSubGoal.id == sp.linked_sub_goal_id).first() if sp.linked_sub_goal_id else None)
+    )
+
+    linked_goal_pct: Optional[float] = None
+    if linked_sub:
+        linked_goal_pct = _format_sub_goal_response(linked_sub).progress_percent
+    elif linked_jar:
+        linked_goal_pct = _format_jar_response(linked_jar).progress_percent
+
+    conflicts = _detect_school_conflicts_for_shift(
+        db, sp.user_id, sp.shift_date, sp.start_time, sp.end_time
+    )
+
+    return GigShiftPlanResponse(
+        id=sp.id,
+        user_id=sp.user_id,
+        shift_date=sp.shift_date,
+        day_name=day_name,
+        title=sp.title,
+        icon=sp.icon or "🛵",
+        start_time=sp.start_time or "10:00",
+        end_time=sp.end_time or "14:00",
+        target_amount=target,
+        earned_amount=earned,
+        progress_percent=pct,
+        purpose_type=sp.purpose_type or "EXPENSE_EVENT",
+        linked_jar_id=sp.linked_jar_id,
+        linked_jar_name=linked_jar.name if linked_jar else None,
+        linked_sub_goal_id=sp.linked_sub_goal_id,
+        linked_sub_goal_title=linked_sub.title if linked_sub else None,
+        linked_goal_progress_percent=linked_goal_pct,
+        status=sp.status or "planned",
+        is_expense_settled=bool(sp.is_expense_settled),
+        note=sp.note,
+        school_conflicts=conflicts,
+        completed_at=sp.completed_at,
+        created_at=sp.created_at,
+        updated_at=sp.updated_at,
+    )
+
+
+def complete_gig_shift_record(
+    db: Session,
+    sp: GigShiftPlan,
+    earned_amount: float,
+    surplus_destination_jar_id: Optional[int] = None,
+    settle_expense_now: bool = False,
+    note: Optional[str] = None,
+    user: Optional[User] = None,
+) -> Dict[str, Any]:
+    """Chốt ca chạy theo ngày và tự động hạch toán tiền vào đúng mục đích."""
+    if sp.status in ("completed", "spent"):
+        raise HTTPException(status_code=400, detail="Ca chạy này đã được chốt trước đó rồi!")
+
+    earned = _validate_positive_money(earned_amount, "Số tiền thực tế kiếm được")
+    now = vn_now()
+    user_id = sp.user_id
+
+    jars = _get_or_create_default_jars(db, user_id)
+    living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+    tet_jar = next((j for j in jars if j.jar_type == "TET"), None)
+
+    summary_msg = ""
+    if sp.purpose_type == "SAVINGS_GOAL":
+        sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == sp.linked_sub_goal_id).first() if sp.linked_sub_goal_id else None
+        dest_jar = None
+        if sg:
+            dest_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == sg.jar_id).first()
+            sg.saved_amount = round(float(sg.saved_amount or 0) + earned, 0)
+            if sg.target_amount and sg.target_amount > 0 and sg.saved_amount >= sg.target_amount:
+                sg.is_completed = True
+                sg.completed_at = sg.completed_at or now
+            sg.updated_at = now
+            if dest_jar:
+                dest_jar.updated_at = now
+                db.add(JarTransaction(
+                    jar_id=dest_jar.id,
+                    user_id=user_id,
+                    amount=earned,
+                    transaction_type="INCOME_GIG",
+                    category="ca_chay_muc_tieu",
+                    description=f"Ca chạy ({sp.title}) -> Góp vào mục tiêu con: {sg.title}",
+                    transaction_time=now,
+                ))
+            summary_msg = f"Đã chốt ca +{earned:,.0f}đ và cộng thẳng vào mục tiêu '{sg.title}' ({int(sg.saved_amount):,.0f}đ / {int(sg.target_amount):,.0f}đ)!"
+        else:
+            if sp.linked_jar_id:
+                dest_jar = db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id == sp.linked_jar_id).first()
+            if not dest_jar:
+                dest_jar = tet_jar or living_jar
+            if dest_jar:
+                dest_jar.current_balance = round(float(dest_jar.current_balance or 0) + earned, 0)
+                dest_jar.updated_at = now
+                db.add(JarTransaction(
+                    jar_id=dest_jar.id,
+                    user_id=user_id,
+                    amount=earned,
+                    transaction_type="INCOME_GIG",
+                    category="ca_chay_muc_tieu",
+                    description=f"Ca chạy ({sp.title}) -> Nạp vào {dest_jar.name}",
+                    transaction_time=now,
+                ))
+                summary_msg = f"Đã chốt ca +{earned:,.0f}đ và cộng thẳng vào '{dest_jar.name}'!"
+    else:
+        # EXPENSE_EVENT (VD: Đóng quỹ đá bóng 400k, Đi ăn cưới bạn/chị)
+        target_val = round(float(sp.target_amount or 0), 0)
+        surplus = max(0.0, earned - target_val) if target_val > 0 else 0.0
+        surplus_jar = None
+        if surplus > 0 and surplus_destination_jar_id:
+            surplus_jar = db.query(FinancialJar).filter(FinancialJar.id == surplus_destination_jar_id).first()
+            if surplus_jar and user is not None:
+                _verify_resource_ownership(surplus_jar, user)
+
+        living_credit = earned - surplus if (surplus > 0 and surplus_jar) else earned
+        if living_jar and living_credit > 0:
+            living_jar.current_balance = round(float(living_jar.current_balance or 0) + living_credit, 0)
+            living_jar.updated_at = now
+            db.add(JarTransaction(
+                jar_id=living_jar.id,
+                user_id=user_id,
+                amount=living_credit,
+                transaction_type="INCOME_GIG",
+                category="ca_chay_su_kien",
+                description=f"Thu nhập ca chạy cho: {sp.title}",
+                transaction_time=now,
+            ))
+
+        if surplus > 0 and surplus_jar:
+            surplus_jar.current_balance = round(float(surplus_jar.current_balance or 0) + surplus, 0)
+            surplus_jar.updated_at = now
+            db.add(JarTransaction(
+                jar_id=surplus_jar.id,
+                user_id=user_id,
+                amount=surplus,
+                transaction_type="INCOME_GIG",
+                category="ca_chay_du",
+                description=f"Tiền dư vượt chỉ tiêu từ ca: {sp.title}",
+                transaction_time=now,
+            ))
+
+        if settle_expense_now and living_jar:
+            spend_amt = target_val if (target_val > 0 and target_val <= earned) else living_credit
+            living_jar.current_balance = round(float(living_jar.current_balance or 0) - spend_amt, 0)
+            db.add(JarTransaction(
+                jar_id=living_jar.id,
+                user_id=user_id,
+                amount=-spend_amt,
+                transaction_type="EXPENSE",
+                category="su_kien",
+                description=f"Chi hoàn tất mục tiêu ca chạy: {sp.title}",
+                transaction_time=now,
+            ))
+            sp.is_expense_settled = True
+
+        summary_msg = f"Đã chốt ca +{earned:,.0f}đ cho '{sp.title}'!"
+        if surplus > 0 and surplus_jar:
+            summary_msg += f" Phần vượt chỉ tiêu +{surplus:,.0f}đ đã nạp sang '{surplus_jar.name}'."
+        if sp.is_expense_settled:
+            summary_msg += " Đã ghi nhận tất toán khoản chi luôn!"
+
+    sp.earned_amount = earned
+    sp.status = "spent" if sp.is_expense_settled else "completed"
+    sp.completed_at = now
+    if note:
+        sp.note = note.strip()
+    sp.updated_at = now
+
+    db.commit()
+    db.refresh(sp)
+    return {
+        "status": "success",
+        "message": summary_msg,
+        "shift": _format_gig_shift_response(db, sp),
+    }
+
+
+@router.get("/gig-shifts", response_model=List[GigShiftPlanResponse])
+def list_gig_shifts(
+    start_date: Optional[datetime.date] = None,
+    end_date: Optional[datetime.date] = None,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Lấy danh sách các ca chạy theo ngày của người dùng."""
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+
+    today = vn_today()
+    s_date = start_date or (today - datetime.timedelta(days=3))
+    e_date = end_date or (today + datetime.timedelta(days=30))
+
+    q = db.query(GigShiftPlan).filter(
+        GigShiftPlan.shift_date >= s_date,
+        GigShiftPlan.shift_date <= e_date,
+    )
+    if user_id:
+        q = q.filter(GigShiftPlan.user_id == user_id)
+    else:
+        q = q.filter(GigShiftPlan.user_id.is_(None))
+
+    shifts = q.order_by(GigShiftPlan.shift_date.asc(), GigShiftPlan.start_time.asc(), GigShiftPlan.id.asc()).all()
+    jar_ids = {s.linked_jar_id for s in shifts if s.linked_jar_id}
+    sub_ids = {s.linked_sub_goal_id for s in shifts if s.linked_sub_goal_id}
+    jars_map = {
+        j.id: j
+        for j in db.query(FinancialJar).options(joinedload(FinancialJar.sub_goals)).filter(FinancialJar.id.in_(jar_ids)).all()
+    } if jar_ids else {}
+    subs_map = {
+        sg.id: sg
+        for sg in db.query(FinancialSubGoal).filter(FinancialSubGoal.id.in_(sub_ids)).all()
+    } if sub_ids else {}
+
+    return [_format_gig_shift_response(db, s, jars_map=jars_map, subs_map=subs_map) for s in shifts]
+
+
+@router.post("/gig-shifts", response_model=GigShiftPlanResponse, status_code=201)
+def create_gig_shift(
+    payload: GigShiftPlanCreate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Lên lịch một ca chạy theo ngày (chi sự kiện hoặc góp vào quỹ tiết kiệm)."""
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+
+    clean_title = (payload.title or "").strip()
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="Tên mục đích ca chạy không được để trống!")
+    if len(clean_title) > 150:
+        raise HTTPException(status_code=400, detail="Tên ca chạy không được vượt quá 150 ký tự!")
+
+    s_time = (payload.start_time or "10:00").strip()
+    e_time = (payload.end_time or "14:00").strip()
+    if s_time >= e_time:
+        raise HTTPException(status_code=400, detail="Giờ bắt đầu ca chạy phải sớm hơn giờ kết thúc!")
+
+    target_amt = round(float(payload.target_amount or 0), 0)
+    if target_amt < 0 or target_amt > 500_000_000:
+        raise HTTPException(status_code=400, detail="Chỉ tiêu ca chạy không hợp lệ!")
+
+    purpose = payload.purpose_type if payload.purpose_type in ("EXPENSE_EVENT", "SAVINGS_GOAL") else "EXPENSE_EVENT"
+    linked_jar_id = payload.linked_jar_id
+    linked_sub_id = payload.linked_sub_goal_id
+    now = vn_now()
+
+    # Hỗ trợ tạo nhanh Quỹ / Mục tiêu tiết kiệm mới ngay lúc lên lịch ca chạy (VD: Mua giày cho bố 1tr)
+    if purpose == "SAVINGS_GOAL" and payload.auto_create_goal_title and payload.auto_create_goal_title.strip():
+        goal_title = payload.auto_create_goal_title.strip()
+        goal_target = _validate_positive_money(payload.auto_create_goal_target or target_amt or 1000000, "Số tiền quỹ mới")
+        if payload.auto_create_parent_jar_id:
+            parent_jar = db.query(FinancialJar).filter(FinancialJar.id == payload.auto_create_parent_jar_id).first()
+            if not parent_jar:
+                raise HTTPException(status_code=404, detail="Không tìm thấy hũ cha để tạo mục tiêu con!")
+            _verify_resource_ownership(parent_jar, user)
+            new_sg = FinancialSubGoal(
+                jar_id=parent_jar.id,
+                user_id=user_id,
+                title=goal_title,
+                target_amount=goal_target,
+                saved_amount=0.0,
+                icon=(payload.icon or "🎯").strip() or "🎯",
+                is_completed=False,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(new_sg)
+            db.flush()
+            linked_jar_id = parent_jar.id
+            linked_sub_id = new_sg.id
+        else:
+            new_jar = FinancialJar(
+                user_id=user_id,
+                name=goal_title,
+                jar_type="CUSTOM",
+                target_amount=goal_target,
+                current_balance=0.0,
+                icon=(payload.icon or "🎯").strip() or "🎯",
+                color="#10B981",
+                note=f"Tạo từ lịch ca chạy ({payload.shift_date.isoformat()})",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(new_jar)
+            db.flush()
+            linked_jar_id = new_jar.id
+            linked_sub_id = None
+    else:
+        if linked_sub_id:
+            sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == linked_sub_id).first()
+            if not sg:
+                raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu con đã chọn!")
+            _verify_resource_ownership(sg, user)
+            linked_jar_id = sg.jar_id
+        elif linked_jar_id:
+            j = db.query(FinancialJar).filter(FinancialJar.id == linked_jar_id).first()
+            if not j:
+                raise HTTPException(status_code=404, detail="Không tìm thấy hũ mục tiêu đã chọn!")
+            _verify_resource_ownership(j, user)
+
+    sp = GigShiftPlan(
+        user_id=user_id,
+        shift_date=payload.shift_date,
+        title=clean_title,
+        icon=(payload.icon or "🛵").strip() or "🛵",
+        start_time=s_time,
+        end_time=e_time,
+        target_amount=target_amt,
+        earned_amount=0.0,
+        purpose_type=purpose,
+        linked_jar_id=linked_jar_id,
+        linked_sub_goal_id=linked_sub_id,
+        status="planned",
+        is_expense_settled=False,
+        note=payload.note.strip() if payload.note else None,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(sp)
+    db.commit()
+    db.refresh(sp)
+    return _format_gig_shift_response(db, sp)
+
+
+@router.put("/gig-shifts/{shift_id}", response_model=GigShiftPlanResponse)
+def update_gig_shift(
+    shift_id: int,
+    payload: GigShiftPlanUpdate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Chỉnh sửa thông tin ca chạy theo ngày."""
+    sp = db.query(GigShiftPlan).filter(GigShiftPlan.id == shift_id).first()
+    if not sp:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ca chạy!")
+    _verify_resource_ownership(sp, user)
+
+    if payload.shift_date is not None:
+        sp.shift_date = payload.shift_date
+    if payload.title is not None:
+        clean_t = payload.title.strip()
+        if not clean_t:
+            raise HTTPException(status_code=400, detail="Tên ca chạy không được để trống!")
+        sp.title = clean_t
+    if payload.icon is not None:
+        sp.icon = payload.icon.strip() or "🛵"
+    new_s = payload.start_time.strip() if payload.start_time is not None else sp.start_time
+    new_e = payload.end_time.strip() if payload.end_time is not None else sp.end_time
+    if new_s >= new_e:
+        raise HTTPException(status_code=400, detail="Giờ bắt đầu phải sớm hơn giờ kết thúc!")
+    sp.start_time = new_s
+    sp.end_time = new_e
+    if payload.target_amount is not None:
+        if payload.target_amount < 0:
+            raise HTTPException(status_code=400, detail="Chỉ tiêu không được âm!")
+        sp.target_amount = round(float(payload.target_amount), 0)
+    if payload.purpose_type in ("EXPENSE_EVENT", "SAVINGS_GOAL"):
+        sp.purpose_type = payload.purpose_type
+    if payload.linked_sub_goal_id is not None:
+        if payload.linked_sub_goal_id == 0:
+            sp.linked_sub_goal_id = None
+        else:
+            sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == payload.linked_sub_goal_id).first()
+            if not sg:
+                raise HTTPException(status_code=404, detail="Không tìm thấy mục tiêu con!")
+            _verify_resource_ownership(sg, user)
+            sp.linked_sub_goal_id = sg.id
+            sp.linked_jar_id = sg.jar_id
+    elif payload.linked_jar_id is not None:
+        if payload.linked_jar_id == 0:
+            sp.linked_jar_id = None
+        else:
+            j = db.query(FinancialJar).filter(FinancialJar.id == payload.linked_jar_id).first()
+            if not j:
+                raise HTTPException(status_code=404, detail="Không tìm thấy hũ mục tiêu!")
+            _verify_resource_ownership(j, user)
+            sp.linked_jar_id = j.id
+    if payload.status in ("planned", "completed", "spent", "skipped"):
+        sp.status = payload.status
+    if payload.note is not None:
+        sp.note = payload.note.strip() or None
+
+    sp.updated_at = vn_now()
+    db.commit()
+    db.refresh(sp)
+    return _format_gig_shift_response(db, sp)
+
+
+@router.delete("/gig-shifts/{shift_id}")
+def delete_gig_shift(
+    shift_id: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Xóa một ca chạy theo ngày khỏi lịch."""
+    sp = db.query(GigShiftPlan).filter(GigShiftPlan.id == shift_id).first()
+    if not sp:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ca chạy!")
+    _verify_resource_ownership(sp, user)
+    title = sp.title
+    db.delete(sp)
+    db.commit()
+    return {"status": "success", "message": f"Đã xóa ca chạy '{title}'."}
+
+
+@router.post("/gig-shifts/{shift_id}/complete")
+def complete_gig_shift(
+    shift_id: int,
+    payload: GigShiftCompleteRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Chốt ca chạy theo ngày và hạch toán tiền về đúng mục đích / quỹ liên kết."""
+    sp = db.query(GigShiftPlan).filter(GigShiftPlan.id == shift_id).first()
+    if not sp:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ca chạy!")
+    _verify_resource_ownership(sp, user)
+    return complete_gig_shift_record(
+        db=db,
+        sp=sp,
+        earned_amount=payload.earned_amount,
+        surplus_destination_jar_id=payload.surplus_destination_jar_id,
+        settle_expense_now=payload.settle_expense_now,
+        note=payload.note,
+        user=user,
+    )
+
+
+@router.post("/gig-shifts/{shift_id}/settle-expense")
+def settle_gig_shift_expense(
+    shift_id: int,
+    payload: GigShiftSettleExpenseRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Đánh dấu đã đem tiền ca chạy đi đóng quỹ / đi ăn cưới (ghi nhận khoản chi đối ứng)."""
+    sp = db.query(GigShiftPlan).filter(GigShiftPlan.id == shift_id).first()
+    if not sp:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ca chạy!")
+    _verify_resource_ownership(sp, user)
+    if sp.is_expense_settled:
+        raise HTTPException(status_code=400, detail="Khoản chi của ca chạy này đã được tất toán rồi!")
+
+    default_spend = sp.target_amount if (sp.target_amount and sp.target_amount > 0) else sp.earned_amount
+    spend_amt = _validate_positive_money(payload.spent_amount or default_spend, "Số tiền thực chi")
+
+    jars = _get_or_create_default_jars(db, sp.user_id)
+    living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+    if not living_jar:
+        raise HTTPException(status_code=400, detail="Không tìm thấy Quỹ Sinh Hoạt để ghi nhận chi!")
+
+    now = vn_now()
+    living_jar.current_balance = round(float(living_jar.current_balance or 0) - spend_amt, 0)
+    living_jar.updated_at = now
+    desc_txt = (payload.note or "").strip() or f"Chi cho mục tiêu ca chạy: {sp.title}"
+    db.add(JarTransaction(
+        jar_id=living_jar.id,
+        user_id=sp.user_id,
+        amount=-spend_amt,
+        transaction_type="EXPENSE",
+        category="su_kien",
+        description=desc_txt,
+        transaction_time=now,
+    ))
+    sp.is_expense_settled = True
+    sp.status = "spent"
+    sp.updated_at = now
+    db.commit()
+    db.refresh(sp)
+    return {
+        "status": "success",
+        "message": f"Đã tất toán khoản chi -{spend_amt:,.0f}đ cho '{sp.title}'!",
+        "shift": _format_gig_shift_response(db, sp),
+    }
 
 
 # --- 4. DUAL COACH ADVICE ENGINE ---

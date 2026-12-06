@@ -14,6 +14,7 @@ from app.models import (
     FinancialJar,
     JarTransaction,
     TetEarningPlan,
+    GigShiftPlan,
     SchoolClassSchedule,
     SchoolClassAttendance,
 )
@@ -178,20 +179,40 @@ def notify_gig_income_detected(
         f"• 🍲 <b>Hũ Sinh Hoạt (40%):</b> +{living_amt:,.0f}đ"
     )
 
-    reply_markup = {
-        "inline_keyboard": [
-            [
-                {"text": "✅ Phân bổ 60% Tết - 40% Sống", "callback_data": f"gig_split_{amt_int}"},
-            ],
-            [
-                {"text": "🏺 Nạp 100% vào Hũ Tết", "callback_data": f"gig_tet100_{amt_int}"},
-                {"text": "🍲 Nạp 100% vào Hũ Sinh Hoạt", "callback_data": f"gig_living100_{amt_int}"},
-            ],
-            [
-                {"text": "❌ Bỏ qua", "callback_data": "cancel_tx"},
-            ],
-        ]
-    }
+    today = vn_today()
+    planned_today = (
+        db.query(GigShiftPlan)
+        .filter(
+            GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
+            GigShiftPlan.shift_date == today,
+            GigShiftPlan.status == "planned",
+        )
+        .order_by(GigShiftPlan.start_time.asc())
+        .all()
+    )
+
+    keyboard_rows = []
+    for sp in planned_today[:2]:
+        keyboard_rows.append([
+            {
+                "text": f"🎯 Chốt ca hôm nay: {sp.title[:28]}",
+                "callback_data": f"gigplan_{sp.id}_{amt_int}",
+            }
+        ])
+
+    keyboard_rows.extend([
+        [
+            {"text": "✅ Phân bổ 60% Tết - 40% Sống", "callback_data": f"gig_split_{amt_int}"},
+        ],
+        [
+            {"text": "🏺 Nạp 100% vào Hũ Tết", "callback_data": f"gig_tet100_{amt_int}"},
+            {"text": "🍲 Nạp 100% vào Hũ Sinh Hoạt", "callback_data": f"gig_living100_{amt_int}"},
+        ],
+        [
+            {"text": "❌ Bỏ qua", "callback_data": "cancel_tx"},
+        ],
+    ])
+    reply_markup = {"inline_keyboard": keyboard_rows}
 
     res = send_telegram_interactive_msg(token, chat_id, text, reply_markup)
     return res.get("ok", False)
@@ -351,6 +372,28 @@ async def telegram_webhook(
                     f"💡 <i>Mẹo: Cân đối chi tiêu mỗi ngày để giữ trọn vẹn tiền tích lũy cho Hũ Tết nhé!</i>"
                 )
                 edit_telegram_msg(token, chat_id, message_id, reply_text)
+            return {"ok": True}
+
+        # Xử lý chốt trực tiếp vào Ca chạy mục tiêu hôm nay: gigplan_<shift_id>_<amount>
+        gigplan_match = re.match(r"^gigplan_(\d+)_(\d+)$", data)
+        if gigplan_match:
+            from app.routers.focus.finance_jars import complete_gig_shift_record
+
+            shift_id = int(gigplan_match.group(1))
+            amt = float(gigplan_match.group(2))
+            sp = db.query(GigShiftPlan).filter(
+                GigShiftPlan.id == shift_id,
+                GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
+            ).first()
+            if not sp:
+                answer_telegram_callback(token, cq_id, "Không tìm thấy ca chạy!")
+                return {"ok": True}
+            try:
+                res = complete_gig_shift_record(db=db, sp=sp, earned_amount=amt)
+                answer_telegram_callback(token, cq_id, "Đã chốt ca thành công!")
+                edit_telegram_msg(token, chat_id, message_id, f"🎉 <b>{res['message']}</b>")
+            except HTTPException as he:
+                answer_telegram_callback(token, cq_id, str(he.detail))
             return {"ok": True}
 
         # Xử lý nạp tiền ca chạy: gig_split_260000, gig_tet100_260000, gig_living100_260000
@@ -532,7 +575,19 @@ async def telegram_webhook(
             else:
                 lines.append("🎓 Hôm nay không có lịch học trường.")
 
-            if s_enabled:
+            today_gig_shifts = db.query(GigShiftPlan).filter(
+                GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
+                GigShiftPlan.shift_date == today,
+                GigShiftPlan.status != "skipped",
+            ).order_by(GigShiftPlan.start_time.asc()).all()
+
+            if today_gig_shifts:
+                lines.append("\n🛵 <b>Ca chạy mục tiêu hôm nay:</b>")
+                for gs in today_gig_shifts:
+                    t_str = f" — Chỉ tiêu {int(gs.target_amount):,.0f}đ" if (gs.target_amount and gs.target_amount > 0) else ""
+                    st_icon = "✅" if gs.status in ("completed", "spent") else "⏳"
+                    lines.append(f"  {st_icon} <b>{gs.start_time} - {gs.end_time}:</b> {gs.icon or '🛵'} {gs.title}{t_str}")
+            elif s_enabled:
                 lines.append(f"\n🛵 <b>{s_start} - {s_end}:</b> {s_name}")
                 lines.append(f"🏠 <b>{s_end} - {s_home}:</b> Về nhà, ăn uống & nghỉ ngơi")
             lines.append(f"💻 <b>Khung học tập trung:</b> {s_skill}")

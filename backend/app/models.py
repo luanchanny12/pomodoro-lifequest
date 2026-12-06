@@ -583,6 +583,32 @@ class TetEarningPlan(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class GigShiftPlan(Base):
+    """Lịch ca chạy theo ngày gắn với mục tiêu chi tiêu sự kiện hoặc góp quỹ tích lũy."""
+    __tablename__ = "gig_shift_plans"
+    __table_args__ = (
+        Index("idx_gig_shift_user_date", "user_id", "shift_date"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    shift_date = Column(Date, nullable=False, index=True)
+    title = Column(String, nullable=False)
+    icon = Column(String, default="🛵")
+    start_time = Column(String, default="10:00")
+    end_time = Column(String, default="14:00")
+    target_amount = Column(Float, default=0.0)
+    earned_amount = Column(Float, default=0.0)
+    purpose_type = Column(String, default="EXPENSE_EVENT")  # "EXPENSE_EVENT" | "SAVINGS_GOAL"
+    linked_jar_id = Column(Integer, ForeignKey("financial_jars.id", ondelete="SET NULL"), nullable=True)
+    linked_sub_goal_id = Column(Integer, ForeignKey("financial_sub_goals.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String, default="planned")  # "planned" | "completed" | "spent" | "skipped"
+    is_expense_settled = Column(Boolean, default=False)
+    note = Column(Text, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class SchoolClassSchedule(Base):
     """Lịch học trường theo thời khóa biểu cá nhân của từng sinh viên."""
     __tablename__ = "school_class_schedules"

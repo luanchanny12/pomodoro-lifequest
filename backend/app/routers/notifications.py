@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Header, Query
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import NotificationSetting, DailyMatrixTask, StudySessionLog, StudyGoal, SchoolClassSchedule, SchoolClassAttendance, TetEarningPlan
+from app.models import NotificationSetting, DailyMatrixTask, StudySessionLog, StudyGoal, SchoolClassSchedule, SchoolClassAttendance, TetEarningPlan, GigShiftPlan
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional, get_current_user
 from app.routers.focus.common import get_active_deduped_q1_tasks
@@ -198,7 +198,24 @@ def _build_school_daily_message(
     else:
         lines.append("🎉 Hôm nay bạn <b>không có tiết học nào</b> trên trường Đại học Phenikaa!")
 
-    if plan and getattr(plan, "shift_enabled", False):
+    today_gig_shifts = (
+        db.query(GigShiftPlan)
+        .filter(
+            GigShiftPlan.user_id == user_id,
+            GigShiftPlan.shift_date == today_vn,
+            GigShiftPlan.status != "skipped",
+        )
+        .order_by(GigShiftPlan.start_time.asc())
+        .all()
+    ) if user_id else []
+
+    if today_gig_shifts:
+        lines.append("\n🛵 <b>Ca chạy mục tiêu hôm nay:</b>")
+        for gs in today_gig_shifts:
+            target_part = f" — Chỉ tiêu: <b>{int(gs.target_amount):,.0f}đ</b>" if (gs.target_amount and gs.target_amount > 0) else ""
+            done_part = " ✅" if gs.status in ("completed", "spent") else ""
+            lines.append(f"   • {gs.icon or '🛵'} <b>{gs.start_time} - {gs.end_time}:</b> {gs.title}{target_part}{done_part}")
+    elif plan and getattr(plan, "shift_enabled", False):
         s_name = getattr(plan, "shift_name", "Ca làm việc") or "Ca làm việc"
         s_start = getattr(plan, "daily_shift_start", "10:00")
         s_end = getattr(plan, "daily_shift_end", "14:00")
