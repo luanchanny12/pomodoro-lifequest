@@ -71,6 +71,7 @@ from app.routers.focus.common import (
     _update_user_streak,
     _format_goal_response,
     _format_session_response,
+    _normalize_task_title,
 )
 
 router = APIRouter()
@@ -79,14 +80,88 @@ router = APIRouter()
 # ── DAILY 4-QUADRANT MATRIX (EISENHOWER) ──
 # ==========================================
 
+MAX_AUTO_ROLLOVER_DAYS = 3
+_ROLLOVER_PREFIX_RE = re.compile(
+    r"^(?:Tự động chuyển|Chuyển)\s+từ\s+(?:hôm nay\s*\()?(\d{1,2})/(\d{1,2})\)?(?:\s*:\s*|\s*$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_rollover_origin_and_clean_note(
+    note: Optional[str],
+    fallback_date: datetime.date,
+    ref_today: datetime.date,
+) -> tuple:
+    """
+    Trích xuất ngày gốc đầu tiên của chuỗi chuyển giao (tránh cộng dồn vô hạn quá 3 ngày)
+    và giữ lại phần ghi chú thực tế (không xếp chồng 'Tự động chuyển từ A: Tự động chuyển từ B').
+    """
+    raw = (note or "").strip()
+    earliest_origin = fallback_date
+    while raw:
+        m = _ROLLOVER_PREFIX_RE.match(raw)
+        if not m:
+            break
+        day_num, month_num = int(m.group(1)), int(m.group(2))
+        try:
+            cand = datetime.date(ref_today.year, month_num, day_num)
+            if cand > ref_today + datetime.timedelta(days=7):
+                cand = datetime.date(ref_today.year - 1, month_num, day_num)
+            if cand < earliest_origin:
+                earliest_origin = cand
+        except ValueError:
+            pass
+        raw = raw[m.end():].strip()
+
+    if raw.lower() == "chưa hoàn thành":
+        raw = ""
+    return earliest_origin, raw
+
+
+def _sync_task_completion_clones(
+    db: Session,
+    task: DailyMatrixTask,
+    user: Optional[User],
+) -> None:
+    """
+    Khi một công việc được đánh dấu hoàn thành:
+    - Xóa bản sao rollover trùng lặp trong cùng ngày (hoặc đánh dấu hoàn thành đồng bộ) để không bị nhắc lại.
+    - Xóa mọi bản sao tự động/thủ công đã chuyển trước sang các ngày tương lai (VD: ngày mai).
+    """
+    norm = _normalize_task_title(task.title)
+    if not norm or not task.date:
+        return
+    real_user = _get_real_user(user)
+    q = db.query(DailyMatrixTask).filter(
+        DailyMatrixTask.id != task.id,
+        DailyMatrixTask.is_completed == False,
+    )
+    if real_user:
+        q = q.filter(DailyMatrixTask.user_id == real_user.id)
+    else:
+        q = q.filter(DailyMatrixTask.user_id.is_(None))
+
+    for other in q.all():
+        if _normalize_task_title(other.title) != norm or not other.date:
+            continue
+        is_rolled_clone = "chuyển từ" in (other.reflection_note or "").lower()
+        if other.date == task.date:
+            if is_rolled_clone:
+                db.delete(other)
+            else:
+                other.is_completed = True
+                other.completed_at = task.completed_at or datetime.datetime.utcnow()
+                other.updated_at = datetime.datetime.utcnow()
+        elif other.date > task.date and is_rolled_clone:
+            db.delete(other)
+
+
 def _auto_rollover_tasks(db: Session, user: Optional[User], target_date: datetime.date) -> int:
     """
-    Tự động chuyển giao các công việc chưa hoàn thành sang ngày tiếp theo:
-    1. Nếu target_date == vn_today():
-       Tự động gom các việc chưa hoàn thành từ các ngày quá khứ gần nhất (tối đa 14 ngày)
-       chưa từng được hoàn thành vào/sau ngày đó và chưa có mặt ở ngày hôm nay -> tự động chuyển sang ngày hôm nay.
-    2. Nếu target_date == vn_today() + 1 ngày (ngày mai):
-       Tự động gom các việc chưa hoàn thành của ngày hôm nay sang ngày mai để lập kế hoạch tối hôm trước.
+    Tự động chuyển giao các công việc quan trọng (Ô 1 & Ô 2) chưa hoàn thành sang ngày tiếp theo:
+    1. Chỉ tự động chuyển giao việc Ô 1 & Ô 2 trong phạm vi tối đa MAX_AUTO_ROLLOVER_DAYS (3 ngày)
+       kể từ ngày tạo gốc để tránh cộng dồn tồn đọng vô hạn từ tháng trước.
+    2. Bỏ qua hoàn toàn nếu tiêu đề việc đã từng được hoàn thành vào/sau ngày của bản ghi đó.
     """
     current_today = vn_today()
     tomorrow = current_today + datetime.timedelta(days=1)
@@ -96,23 +171,25 @@ def _auto_rollover_tasks(db: Session, user: Optional[User], target_date: datetim
 
     target_user_id = user.id if user else None
 
-    # Lấy danh sách tiêu đề công việc đã có ở ngày đích (để chống trùng lặp)
+    # Lấy danh sách tiêu đề công việc đã có ở ngày đích (cả xong lẫn chưa xong để chống nhân bản)
     dest_query = db.query(DailyMatrixTask).filter(DailyMatrixTask.date == target_date)
     if user:
         dest_query = dest_query.filter(DailyMatrixTask.user_id == user.id)
     else:
         dest_query = dest_query.filter(DailyMatrixTask.user_id.is_(None))
     dest_tasks = dest_query.all()
-    existing_dest_titles = {t.title.strip().lower() for t in dest_tasks if t.title}
+    existing_dest_titles = {_normalize_task_title(t.title) for t in dest_tasks if t.title}
+    existing_dest_titles.discard("")
 
     rolled_count = 0
 
     if target_date == current_today:
-        min_date = current_today - datetime.timedelta(days=14)
+        min_date = current_today - datetime.timedelta(days=MAX_AUTO_ROLLOVER_DAYS)
         past_query = db.query(DailyMatrixTask).filter(
             DailyMatrixTask.date >= min_date,
             DailyMatrixTask.date < current_today,
             DailyMatrixTask.is_completed == False,
+            DailyMatrixTask.quadrant.in_([1, 2]),
         )
         if user:
             past_query = past_query.filter(DailyMatrixTask.user_id == user.id)
@@ -123,39 +200,41 @@ def _auto_rollover_tasks(db: Session, user: Optional[User], target_date: datetim
         if not past_uncompleted:
             return 0
 
-        # Lấy ngày hoàn thành muộn nhất của mỗi tiêu đề (để chỉ bỏ qua nếu việc đó đã được hoàn thành vào/sau ngày của task)
-        completed_rows = (
-            db.query(DailyMatrixTask.title, func.max(DailyMatrixTask.date))
-            .filter(
-                DailyMatrixTask.date >= min_date,
-                DailyMatrixTask.date <= current_today,
-                DailyMatrixTask.is_completed == True,
-            )
+        completed_q = db.query(DailyMatrixTask.title, DailyMatrixTask.date).filter(
+            DailyMatrixTask.date >= current_today - datetime.timedelta(days=30),
+            DailyMatrixTask.date <= current_today,
+            DailyMatrixTask.is_completed == True,
         )
         if user:
-            completed_rows = completed_rows.filter(DailyMatrixTask.user_id == user.id)
+            completed_q = completed_q.filter(DailyMatrixTask.user_id == user.id)
         else:
-            completed_rows = completed_rows.filter(DailyMatrixTask.user_id.is_(None))
+            completed_q = completed_q.filter(DailyMatrixTask.user_id.is_(None))
 
-        latest_completed_map = {
-            row[0].strip().lower(): row[1]
-            for row in completed_rows.group_by(DailyMatrixTask.title).all()
-            if row[0]
-        }
+        latest_completed_map: Dict[str, datetime.date] = {}
+        for c_title, c_date in completed_q.all():
+            norm_c = _normalize_task_title(c_title)
+            if not norm_c or not c_date:
+                continue
+            if norm_c not in latest_completed_map or c_date > latest_completed_map[norm_c]:
+                latest_completed_map[norm_c] = c_date
 
         for t in past_uncompleted:
-            if not t.title:
+            clean_title = _normalize_task_title(t.title)
+            if not clean_title or clean_title in existing_dest_titles:
                 continue
-            clean_title = t.title.strip().lower()
-            if clean_title in existing_dest_titles:
-                continue
-            # Chỉ bỏ qua nếu công việc này đã từng được hoàn thành vào ngày t.date hoặc một ngày sau t.date
+            # Bỏ qua nếu công việc này đã được hoàn thành vào ngày t.date hoặc một ngày sau t.date
             if clean_title in latest_completed_map and latest_completed_map[clean_title] >= t.date:
                 continue
 
-            note = t.reflection_note or ""
-            note_clean = re.sub(r"^Tự động chuyển từ [^:]+:\s*", "", note).strip()
-            reflection_note = f"Tự động chuyển từ {t.date.strftime('%d/%m')}" + (f": {note_clean}" if note_clean and note_clean != "chưa hoàn thành" else "")
+            origin_date, note_clean = _extract_rollover_origin_and_clean_note(
+                t.reflection_note, t.date, current_today
+            )
+            if (current_today - origin_date).days > MAX_AUTO_ROLLOVER_DAYS:
+                continue
+
+            reflection_note = f"Tự động chuyển từ {origin_date.strftime('%d/%m')}" + (
+                f": {note_clean}" if note_clean else ""
+            )
 
             new_task = DailyMatrixTask(
                 user_id=target_user_id,
@@ -175,26 +254,42 @@ def _auto_rollover_tasks(db: Session, user: Optional[User], target_date: datetim
         today_query = db.query(DailyMatrixTask).filter(
             DailyMatrixTask.date == current_today,
             DailyMatrixTask.is_completed == False,
+            DailyMatrixTask.quadrant.in_([1, 2]),
         )
         if user:
             today_query = today_query.filter(DailyMatrixTask.user_id == user.id)
         else:
             today_query = today_query.filter(DailyMatrixTask.user_id.is_(None))
-        today_uncompleted = today_query.order_by(DailyMatrixTask.order_index.asc(), DailyMatrixTask.id.asc()).all()
+        today_rows = today_query.order_by(DailyMatrixTask.order_index.asc(), DailyMatrixTask.id.asc()).all()
 
-        if not today_uncompleted:
+        if not today_rows:
             return 0
 
-        for t in today_uncompleted:
-            if not t.title:
-                continue
-            clean_title = t.title.strip().lower()
-            if clean_title in existing_dest_titles:
+        # Bỏ qua nếu cùng ngày hôm nay đã có bản ghi hoàn thành cùng tiêu đề
+        done_today_q = db.query(DailyMatrixTask.title).filter(
+            DailyMatrixTask.date == current_today,
+            DailyMatrixTask.is_completed == True,
+        )
+        if user:
+            done_today_q = done_today_q.filter(DailyMatrixTask.user_id == user.id)
+        else:
+            done_today_q = done_today_q.filter(DailyMatrixTask.user_id.is_(None))
+        done_today_titles = {_normalize_task_title(r[0]) for r in done_today_q.all() if r[0]}
+
+        for t in today_rows:
+            clean_title = _normalize_task_title(t.title)
+            if not clean_title or clean_title in existing_dest_titles or clean_title in done_today_titles:
                 continue
 
-            note = t.reflection_note or ""
-            note_clean = re.sub(r"^Tự động chuyển từ [^:]+:\s*", "", note).strip()
-            reflection_note = f"Tự động chuyển từ hôm nay ({current_today.strftime('%d/%m')})" + (f": {note_clean}" if note_clean and note_clean != "chưa hoàn thành" else "")
+            origin_date, note_clean = _extract_rollover_origin_and_clean_note(
+                t.reflection_note, current_today, current_today
+            )
+            if (tomorrow - origin_date).days > MAX_AUTO_ROLLOVER_DAYS:
+                continue
+
+            reflection_note = f"Tự động chuyển từ hôm nay ({current_today.strftime('%d/%m')})" + (
+                f": {note_clean}" if note_clean else ""
+            )
 
             new_task = DailyMatrixTask(
                 user_id=target_user_id,
@@ -397,7 +492,24 @@ def update_matrix_task(
     if data.description is not None:
         task.description = data.description
     if data.date is not None:
+        old_date = task.date
         task.date = data.date
+        # Nếu dời việc quá khứ về ngày mới mà ngày mới đã có sẵn bản sao rollover chưa hoàn thành, dọn bản sao trùng
+        if old_date != data.date:
+            norm_moved = _normalize_task_title(task.title)
+            real_user = _get_real_user(user)
+            dup_q = db.query(DailyMatrixTask).filter(
+                DailyMatrixTask.id != task.id,
+                DailyMatrixTask.date == data.date,
+                DailyMatrixTask.is_completed == False,
+            )
+            if real_user:
+                dup_q = dup_q.filter(DailyMatrixTask.user_id == real_user.id)
+            else:
+                dup_q = dup_q.filter(DailyMatrixTask.user_id.is_(None))
+            for dup in dup_q.all():
+                if _normalize_task_title(dup.title) == norm_moved and "chuyển từ" in (dup.reflection_note or "").lower():
+                    db.delete(dup)
     if data.quadrant is not None:
         task.quadrant = max(1, min(4, data.quadrant))
     if data.goal_id is not None:
@@ -418,6 +530,8 @@ def update_matrix_task(
             )
         task.is_completed = data.is_completed
         task.completed_at = datetime.datetime.utcnow() if data.is_completed else None
+        if data.is_completed:
+            _sync_task_completion_clones(db, task, user)
     if data.reflection_note is not None:
         task.reflection_note = data.reflection_note
     if data.order_index is not None:
@@ -474,22 +588,7 @@ def toggle_matrix_task(
         # Chỉ kéo dài streak nếu hoàn thành công việc của ngày hôm nay
         if task.date == current_today:
             _update_user_streak(db, user, task.date)
-            # Dọn dẹp bản sao tự động chuyển sang ngày mai nếu hôm nay đã hoàn thành xong
-            tomorrow = current_today + datetime.timedelta(days=1)
-            tomorrow_copy_query = db.query(DailyMatrixTask).filter(
-                DailyMatrixTask.date == tomorrow,
-                DailyMatrixTask.is_completed == False,
-            )
-            real_user = _get_real_user(user)
-            if real_user:
-                tomorrow_copy_query = tomorrow_copy_query.filter(DailyMatrixTask.user_id == real_user.id)
-            else:
-                tomorrow_copy_query = tomorrow_copy_query.filter(DailyMatrixTask.user_id.is_(None))
-            clean_task_title = task.title.strip().lower()
-            for t_copy in tomorrow_copy_query.all():
-                if t_copy.title.strip().lower() == clean_task_title:
-                    if t_copy.reflection_note and "tự động chuyển từ" in t_copy.reflection_note.lower():
-                        db.delete(t_copy)
+        _sync_task_completion_clones(db, task, user)
 
     db.commit()
     db.refresh(task)
@@ -561,6 +660,29 @@ def delete_matrix_task(
     if not task:
         raise HTTPException(status_code=404, detail="Không tìm thấy công việc")
     _verify_resource_ownership(task, user)
+    norm = _normalize_task_title(task.title)
+    task_date = task.date
+    real_user = _get_real_user(user)
+
+    if norm and task_date:
+        related_q = db.query(DailyMatrixTask).filter(
+            DailyMatrixTask.id != task.id,
+            DailyMatrixTask.is_completed == False,
+        )
+        if real_user:
+            related_q = related_q.filter(DailyMatrixTask.user_id == real_user.id)
+        else:
+            related_q = related_q.filter(DailyMatrixTask.user_id.is_(None))
+
+        window_start = task_date - datetime.timedelta(days=14)
+        for other in related_q.all():
+            if _normalize_task_title(other.title) != norm or not other.date:
+                continue
+            if window_start <= other.date <= task_date:
+                db.delete(other)
+            elif other.date > task_date and "chuyển từ" in (other.reflection_note or "").lower():
+                db.delete(other)
+
     db.delete(task)
     db.commit()
     invalidate_user_cache(user)

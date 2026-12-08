@@ -53,7 +53,7 @@ def get_deadlines(
     tasks = get_active_deduped_q1_tasks(
         db,
         user_id,
-        min_date=today - timedelta(days=30),
+        min_date=today - timedelta(days=3),
     )
 
     # 3. Query School Class Schedules (Thời khóa biểu trường của người dùng)
@@ -266,7 +266,7 @@ def get_deadlines(
     core_tasks = [d for d in deadlines if d["type"] in ["goal", "task"]]
     summary = {
         "overdue": len([d for d in core_tasks if d["days_left"] < 0]),
-        "today": len([d for d in deadlines if d["days_left"] == 0]),
+        "today": len([d for d in core_tasks if d["days_left"] == 0]),
         "urgent": len([d for d in core_tasks if 0 <= d["days_left"] <= 3]),
         "soon": len([d for d in deadlines if 3 < d["days_left"] <= 7]),
         "future": len([d for d in deadlines if d["days_left"] > 7]),

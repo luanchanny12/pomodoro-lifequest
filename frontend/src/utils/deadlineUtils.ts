@@ -142,7 +142,12 @@ export function buildDeadlinesPayload(
     const tid = Number(t.id) || 0
 
     const doneRef = latestCompleted.get(norm)
-    if (doneRef && (ymd < doneRef.date || (ymd === doneRef.date && tid <= doneRef.id))) {
+    const isRolledClone = (t.reflection_note || '').toLowerCase().includes('chuyển từ')
+    if (
+      doneRef &&
+      (ymd < doneRef.date ||
+        (ymd === doneRef.date && (tid <= doneRef.id || isRolledClone)))
+    ) {
       continue
     }
 

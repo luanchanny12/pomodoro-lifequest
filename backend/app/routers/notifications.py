@@ -14,7 +14,7 @@ from app.database import get_db
 from app.models import NotificationSetting, DailyMatrixTask, StudySessionLog, StudyGoal, SchoolClassSchedule, SchoolClassAttendance, TetEarningPlan, GigShiftPlan
 from app.models_auth import User
 from app.routers.auth import get_current_user_optional, get_current_user
-from app.routers.focus.common import get_active_deduped_q1_tasks
+from app.routers.focus.common import get_active_deduped_q1_tasks, _normalize_task_title
 from app.services.phenikaa_sync import is_class_scheduled_on_date
 from app.schemas import (
     NotificationSettingsResponse,
@@ -94,7 +94,7 @@ def _query_user_deadlines(db: Session, user_id: Optional[int], today_vn: date) -
     for g in goals:
         entries.append(_DeadlineEntry(title=g.title, target_date=g.target_date, source="goal", notes=g.notes))
 
-    min_date = today_vn - datetime.timedelta(days=14)
+    min_date = today_vn - datetime.timedelta(days=3)
     max_date = today_vn + datetime.timedelta(days=3)
     # Lọc ĐÚNG Ô 1 (Làm ngay: Quan trọng & Khẩn cấp), đã khử trùng bản sao rollover & việc đã hoàn thành sau đó
     matrix_tasks = get_active_deduped_q1_tasks(
@@ -108,6 +108,34 @@ def _query_user_deadlines(db: Session, user_id: Optional[int], today_vn: date) -
 
     entries.sort(key=lambda item: (item.target_date, 0 if item.source == "goal" else 1))
     return entries
+
+
+def _deduplicate_daily_tasks(raw_tasks: list) -> list:
+    """
+    Khử trùng danh sách việc trong ngày theo tiêu đề chuẩn hóa:
+    nếu một việc đã có bản ghi hoàn thành hôm nay thì loại bỏ mọi bản sao chưa hoàn thành trùng tên.
+    """
+    completed_norms = {
+        _normalize_task_title(getattr(t, "title", ""))
+        for t in raw_tasks
+        if getattr(t, "is_completed", False) and _normalize_task_title(getattr(t, "title", ""))
+    }
+    seen_norms = set()
+    deduped = []
+    # Ưu tiên giữ bản đã hoàn thành trước để tính % tiến độ chính xác
+    ordered = sorted(raw_tasks, key=lambda item: (0 if getattr(item, "is_completed", False) else 1, getattr(item, "id", 0) or 0))
+    for t in ordered:
+        norm = _normalize_task_title(getattr(t, "title", ""))
+        if not norm:
+            continue
+        if norm in seen_norms:
+            continue
+        if not getattr(t, "is_completed", False) and norm in completed_norms:
+            continue
+        seen_norms.add(norm)
+        deduped.append(t)
+    deduped.sort(key=lambda item: (getattr(item, "quadrant", 2) or 2, getattr(item, "order_index", 0) or 0, getattr(item, "id", 0) or 0))
+    return deduped
 
 
 def send_telegram_msg(token: str, chat_id: str, message: str, reply_markup: Optional[dict] = None) -> dict:
@@ -513,12 +541,13 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
             if user_record and user_record.display_name:
                 display_name = user_record.display_name
 
-            tasks = (
+            raw_tasks = (
                 db.query(DailyMatrixTask)
                 .filter(DailyMatrixTask.user_id == setting.user_id, DailyMatrixTask.date == today_vn)
                 .order_by(DailyMatrixTask.quadrant.asc(), DailyMatrixTask.order_index.asc())
                 .all()
             )
+            tasks = _deduplicate_daily_tasks(raw_tasks)
 
             sessions = (
                 db.query(StudySessionLog)
@@ -528,7 +557,11 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
             today_hours = round(sum(s.duration_hours for s in sessions), 1)
             deadlines = _query_user_deadlines(db, setting.user_id, today_vn)
 
-        uncompleted_count = len([t for t in tasks if not getattr(t, "is_completed", False)])
+        # Chỉ đếm việc quan trọng (Ô 1 & Ô 2) chưa hoàn thành khi xét nhắc nhở định kỳ tránh spam vì ghi chú Ô 3/4
+        priority_uncompleted_count = len([
+            t for t in tasks
+            if not getattr(t, "is_completed", False) and getattr(t, "quadrant", 2) in (1, 2)
+        ])
         urgent_deadlines = [
             d for d in deadlines
             if getattr(d, "target_date", None) and (d.target_date - today_vn).days <= 1
@@ -612,8 +645,8 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 db.rollback()
                 details.append(f"Lỗi gửi nhắc quên Deadline (Chat ID {chat_id[:4]}***): {str(e)}")
 
-        # 4. Check In-Day Periodic Interval Reminder (nhắc nhở việc/deadline chưa xong sau mỗi N giờ)
-        interval_due = _is_interval_due(now_vn, setting, uncompleted_count, len(urgent_deadlines))
+        # 4. Check In-Day Periodic Interval Reminder (nhắc nhở việc quan trọng/deadline chưa xong sau mỗi N giờ)
+        interval_due = _is_interval_due(now_vn, setting, priority_uncompleted_count, len(urgent_deadlines))
         if interval_due and not morning_due and not evening_due and not nudge_due:
             msg = format_telegram_task_message(
                 display_name=display_name,
@@ -1014,12 +1047,13 @@ def test_telegram_summary_notification(
     if include_details is None:
         include_details = True
 
-    tasks = (
+    raw_tasks = (
         db.query(DailyMatrixTask)
         .filter(DailyMatrixTask.user_id == user.id, DailyMatrixTask.date == today_vn)
         .order_by(DailyMatrixTask.quadrant.asc(), DailyMatrixTask.order_index.asc())
         .all()
     )
+    tasks = _deduplicate_daily_tasks(raw_tasks)
 
     sessions = (
         db.query(StudySessionLog)

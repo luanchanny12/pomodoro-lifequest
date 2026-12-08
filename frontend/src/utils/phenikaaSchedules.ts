@@ -206,7 +206,7 @@ export const DEFAULT_TET_PLAN = {
   tet_date: '2027-02-06',
   days_remaining: 77,
   daily_target_needed: 200000,
-  shift_enabled: true,
+  shift_enabled: false,
   shift_name: 'Ca kiếm tiền (10h-14h)',
   daily_shift_start: '10:00',
   daily_shift_end: '14:00',

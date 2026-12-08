@@ -247,7 +247,7 @@ def _get_or_create_tet_plan(db: Session, user_id: Optional[int]) -> TetEarningPl
             plan_name="Kế Hoạch Đón Tết" if is_luan else "Kế Hoạch Tài Chính",
             tet_target_amount=15000000.0 if is_luan else 10000000.0,
             tet_date=datetime.date(2027, 2, 6),  # Mùng 1 Tết Đinh Mùi
-            shift_enabled=True if is_luan else False,
+            shift_enabled=False,
             shift_name="Ca chạy xe" if is_luan else "Ca kiếm tiền",
             daily_shift_start="10:00",
             daily_shift_end="14:00",

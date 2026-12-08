@@ -60,6 +60,9 @@ def auth_users():
         db.commit()
         db.refresh(user_luan)
 
+    db.query(TetEarningPlan).filter(TetEarningPlan.user_id == user_luan.id).delete()
+    db.commit()
+
     token_bk = create_access_token(user_bk.id, user_bk.username)
     token_tutor = create_access_token(user_tutor.id, user_tutor.username)
     token_luan = create_access_token(user_luan.id, user_luan.username)
@@ -156,7 +159,7 @@ def test_luan_account_preserves_shift_and_courses(auth_users):
     plan_res = client.get("/api/finance/tet-plan", headers=headers)
     assert plan_res.status_code == 200
     plan = plan_res.json()
-    assert plan["shift_enabled"] is True
+    assert plan["shift_enabled"] is False
     assert plan["shift_name"] == "Ca chạy xe"
     assert plan["daily_shift_start"] == "10:00"
     assert plan["daily_shift_end"] == "14:00"

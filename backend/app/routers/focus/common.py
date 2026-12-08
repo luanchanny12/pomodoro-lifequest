@@ -369,8 +369,13 @@ def get_active_deduped_q1_tasks(
             continue
 
         done_ref = latest_completed.get(norm)
-        if done_ref and (t.date, t.id or 0) <= done_ref:
-            continue
+        if done_ref:
+            done_date, done_id = done_ref
+            is_rolled_clone = "chuyển từ" in (t.reflection_note or "").lower()
+            if t.date < done_date:
+                continue
+            if t.date == done_date and ((t.id or 0) <= done_id or is_rolled_clone):
+                continue
 
         prev = latest_active_by_title.get(norm)
         if prev is None or (t.date, t.id or 0) > (prev.date, prev.id or 0):
@@ -400,5 +405,6 @@ __all__ = [
     "_update_user_streak",
     "_format_goal_response",
     "_format_session_response",
+    "_normalize_task_title",
     "get_active_deduped_q1_tasks",
 ]
