@@ -827,13 +827,7 @@ def process_telegram_update_payload(
                 )
                 return {"ok": True}
 
-        # Lệnh gõ tắt nhanh nạp ca chạy ở đầu câu: e.g. "chay duoc 260k", "kiem duoc 270k"
-        match_chay = re.match(r"^(?:chay|kiem)\s+(?:duoc\s+)?(\d+)(?:k|000)?$", text_lower)
-        if match_chay:
-            val_num = int(match_chay.group(1))
-            amt = val_num * 1000 if ("k" in text_lower or val_num < 1000) else val_num
-            notify_gig_income_detected(db, user_id, amt, "Tin nhắn báo từ người dùng")
-            return {"ok": True}
+        # Lệnh gõ tắt nhanh nạp ca chạy ở đầu câu: e.g. "chay duoc 260k" -> chuyển thẳng qua Trợ lý AI chốt ca & cộng Số Tiền Hiện Có!
 
         # Mọi tin nhắn tự nhiên, tâm sự, hỏi bài, hỏi lịch, kể chuyện chi tiêu -> Trợ lý AI Gemini xử lý!
         send_telegram_chat_action(token, chat_id, action="typing")
@@ -884,14 +878,19 @@ def _dispatch_quick_view_command(
             .order_by(FinancialJar.id.asc())
             .all()
         )
-        lines = ["🏺 <b>TÌNH HÌNH CÁC HŨ TÀI CHÍNH & MỤC TIÊU:</b>\n"]
+        living_j = next((j for j in jars if j.jar_type == "LIVING"), None)
+        lines = ["🏺 <b>SỐ TIỀN HIỆN CÓ & CÁC HŨ MỤC TIÊU:</b>\n"]
+        if living_j:
+            lines.append(
+                f"💰 <b>SỐ TIỀN HIỆN CÓ (Ví thực tế / {living_j.name}):</b> <code>{int(round(float(living_j.current_balance or 0), 0)):,}đ</code>\n"
+            )
+        lines.append("🎯 <b>Các Hũ Mục Tiêu Tiết Kiệm:</b>")
         for j in jars:
+            if j.jar_type == "LIVING":
+                continue
             sub_goals = sorted(j.sub_goals or [], key=lambda x: (x.order_index or 0, x.id or 0))
             sub_saved_sum = sum(float(sg.saved_amount or 0) for sg in sub_goals)
-            if j.jar_type == "LIVING":
-                achieved = round(float(j.current_balance or 0), 0)
-            else:
-                achieved = round(max(0.0, float(j.current_balance or 0)) + sub_saved_sum, 0)
+            achieved = round(max(0.0, float(j.current_balance or 0)) + sub_saved_sum, 0)
             target = round(float(j.target_amount or 0), 0)
             pct = min(100.0, round((achieved / target) * 100.0, 1)) if target > 0 else 0.0
             lines.append(
@@ -1118,18 +1117,28 @@ def _dispatch_quick_view_command(
             JarTransaction.transaction_time <= end_dt,
         ).order_by(JarTransaction.transaction_time.desc()).all()
 
-        inc_total = sum(float(tx.amount) for tx in txs if (tx.amount or 0) > 0 and tx.transaction_type != "TRANSFER")
-        exp_total = sum(abs(float(tx.amount)) for tx in txs if (tx.amount or 0) < 0 and tx.transaction_type != "TRANSFER")
+        inc_total = sum(
+            float(tx.amount)
+            for tx in txs
+            if (tx.amount or 0) > 0 and tx.transaction_type in ("INCOME", "INCOME_GIG")
+        )
+        exp_total = sum(
+            abs(float(tx.amount))
+            for tx in txs
+            if (tx.amount or 0) < 0 and tx.transaction_type == "EXPENSE"
+        )
         net_total = inc_total - exp_total
 
         lines = [
-            f"💸 <b>THU - CHI TRONG HÔM NAY ({today.strftime('%d/%m/%Y')}):</b>\n",
-            f"• 🟢 <b>Thu hôm nay:</b> <code>+{int(inc_total):,}đ</code>",
-            f"• 🔴 <b>Chi hôm nay:</b> <code>-{int(exp_total):,}đ</code>",
-            f"• ⚖️ <b>Chênh lệch ròng:</b> <code>{'+' if net_total >= 0 else ''}{int(net_total):,}đ</code>",
+            f"💸 <b>SỐ TIỀN HIỆN CÓ & THU - CHI HÔM NAY ({today.strftime('%d/%m/%Y')}):</b>\n",
         ]
         if living_jar:
-            lines.append(f"• 🍲 <b>Số dư {living_jar.name}:</b> <code>{int(living_jar.current_balance or 0):,}đ</code>")
+            lines.append(f"• 💰 <b>SỐ TIỀN HIỆN CÓ (Ví thực tế):</b> <code>{int(living_jar.current_balance or 0):,}đ</code>")
+        lines.extend([
+            f"• 🟢 <b>Kiếm được hôm nay:</b> <code>+{int(inc_total):,}đ</code>",
+            f"• 🔴 <b>Đã tiêu hôm nay:</b> <code>-{int(exp_total):,}đ</code>",
+            f"• ⚖️ <b>Chênh lệch ròng:</b> <code>{'+' if net_total >= 0 else ''}{int(net_total):,}đ</code>",
+        ])
 
         if txs:
             lines.append("\n🧾 <b>Chi tiết giao dịch hôm nay:</b>")
@@ -1164,7 +1173,7 @@ def delete_telegram_webhook_for_token(token: str, drop_pending: bool = False) ->
 
 
 def is_remote_ai_backend_ready(base_url: str) -> bool:
-    """Kiểm tra server Cloud đích đã lên bản build AI đồng bộ Web >= 3.5.0 và có sẵn GEMINI_API_KEY chưa."""
+    """Kiểm tra server Cloud đích đã lên bản build AI đồng bộ Web >= 3.6.0 và có sẵn GEMINI_API_KEY chưa."""
     health_url = f"{base_url.rstrip('/')}/api/health"
     try:
         req = urllib.request.Request(health_url)
@@ -1173,7 +1182,7 @@ def is_remote_ai_backend_ready(base_url: str) -> bool:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
             ver = str((data or {}).get("version") or "")
-            return ver >= "3.5.0" and bool((data or {}).get("ai_ready"))
+            return ver >= "3.6.0" and bool((data or {}).get("ai_ready"))
     except Exception:
         return False
 

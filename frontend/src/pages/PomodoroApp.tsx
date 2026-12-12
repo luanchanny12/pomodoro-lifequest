@@ -691,6 +691,7 @@ export default function PomodoroApp() {
   // Instant paint from localStorage snapshot + background revalidation.
   // Cache survives navigation (gcTime) and is deduped/invalidated centrally.
   const focusKey = currentUser?.id ?? null
+  const liveSyncInterval = import.meta.env.MODE === 'test' ? false : 15000
   const goalsQuery = useQuery({
     queryKey: ['focus', focusKey, 'goals'],
     queryFn: () => focusService.getGoals(),
@@ -698,6 +699,8 @@ export default function PomodoroApp() {
     initialData: () => focusService.getCachedGoals(),
     initialDataUpdatedAt: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchInterval: liveSyncInterval,
   })
   const sessionsQuery = useQuery({
     queryKey: ['focus', focusKey, 'sessions'],
@@ -706,6 +709,8 @@ export default function PomodoroApp() {
     initialData: () => focusService.getCachedSessions(),
     initialDataUpdatedAt: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchInterval: liveSyncInterval,
   })
   const statsQuery = useQuery<FocusStats | null>({
     queryKey: ['focus', focusKey, 'stats'],
@@ -714,6 +719,8 @@ export default function PomodoroApp() {
     initialData: () => focusService.getCachedStats(),
     initialDataUpdatedAt: 0,
     refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    refetchInterval: liveSyncInterval,
   })
   const rewardsQuery = useQuery({
     queryKey: ['focus', focusKey, 'rewards'],
@@ -724,11 +731,15 @@ export default function PomodoroApp() {
     queryKey: ['focus', focusKey, 'matrix'],
     queryFn: () => focusService.getMatrixTasks(),
     enabled: !!currentUser,
+    refetchOnWindowFocus: true,
+    refetchInterval: liveSyncInterval,
   })
   const deadlinesQuery = useQuery<DeadlinesResponse>({
     queryKey: ['focus', focusKey, 'deadlines'],
     queryFn: () => focusService.getDeadlines(),
     enabled: !!currentUser,
+    refetchOnWindowFocus: true,
+    refetchInterval: liveSyncInterval,
   })
 
   const goals = useMemo<StudyGoal[]>(() => goalsQuery.data ?? [], [goalsQuery.data])

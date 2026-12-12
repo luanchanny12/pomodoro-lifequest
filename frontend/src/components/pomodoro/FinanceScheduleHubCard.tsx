@@ -76,8 +76,24 @@ const FinanceScheduleHubCardComponent: React.FC<FinanceScheduleHubCardProps> = (
     }
 
     loadFinanceSummary()
+    if (import.meta.env.MODE === 'test') {
+      return () => {
+        isMounted = false
+      }
+    }
+    const syncHubFinance = () => {
+      if (document.visibilityState === 'visible') {
+        loadFinanceSummary()
+      }
+    }
+    window.addEventListener('focus', syncHubFinance)
+    document.addEventListener('visibilitychange', syncHubFinance)
+    const timer = window.setInterval(syncHubFinance, 12000)
     return () => {
       isMounted = false
+      window.removeEventListener('focus', syncHubFinance)
+      document.removeEventListener('visibilitychange', syncHubFinance)
+      window.clearInterval(timer)
     }
   }, [isAuthenticated])
 
@@ -107,23 +123,25 @@ const FinanceScheduleHubCardComponent: React.FC<FinanceScheduleHubCardProps> = (
     [todayItems]
   )
 
-  // Finance stats
-  const totalBalance = useMemo(
-    () => jars.reduce((acc, j) => acc + (j.current_balance || 0), 0),
+  // Finance stats: Số tiền hiện có (Ví thực tế) & Tiến độ Hũ Tết thực tế (gộp mục tiêu con)
+  const livingJar = useMemo(
+    () => jars.find((j) => j.jar_type === 'LIVING') || jars[0],
     [jars]
   )
+  const currentAvailableMoney = livingJar?.current_balance ?? 0
 
   const tetJar = useMemo(
     () => jars.find((j) => j.jar_type === 'TET'),
     [jars]
   )
+  const tetEffective = tetJar?.effective_achieved_amount ?? tetJar?.current_balance ?? 0
 
   const tetProgressPct = useMemo(() => {
     if (!tetJar) return 0
     const target = tetJar.target_amount || plan?.tet_target_amount || 15000000
     if (target <= 0) return 0
-    return Math.min(100, Math.round((tetJar.current_balance / target) * 100))
-  }, [tetJar, plan])
+    return Math.min(100, Math.round((tetEffective / target) * 100))
+  }, [tetJar, tetEffective, plan])
 
   const formatVndShort = (amount: number) => {
     if (amount >= 1_000_000) {
@@ -161,14 +179,14 @@ const FinanceScheduleHubCardComponent: React.FC<FinanceScheduleHubCardProps> = (
 
               {/* Financial Snapshot */}
               <div className="mt-1 flex items-center gap-2.5 text-xs text-slate-300 flex-wrap">
-                <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
-                  <Coins className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Tổng hũ: {formatVndShort(totalBalance)}</span>
+                <span className="inline-flex items-center gap-1 text-emerald-300 font-bold">
+                  <Wallet className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Số tiền hiện có: {currentAvailableMoney.toLocaleString('vi-VN')}đ</span>
                 </span>
                 {tetJar && (
                   <span className="inline-flex items-center gap-1 text-slate-400 text-[11px]">
                     <span>• Hũ Tết:</span>
-                    <strong className="text-emerald-300">{formatVndShort(tetJar.current_balance)}</strong>
+                    <strong className="text-amber-300">{formatVndShort(tetEffective)}</strong>
                     <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/30">
                       {tetProgressPct}%
                     </span>

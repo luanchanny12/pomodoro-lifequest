@@ -654,12 +654,12 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
             </p>
           </div>
 
-          {/* Card 3: Ví Sinh Hoạt Hàng Ngày & Thu - Chi Hôm Nay (Đồng bộ trực tiếp với AI Telegram) */}
-          <div className="p-4 rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-gradient-to-br from-emerald-50/50 via-teal-50/30 to-blue-50/30 dark:from-emerald-950/20 dark:to-blue-950/15 flex flex-col justify-between">
+          {/* Card 3: Số Tiền Hiện Có (Ví thực tế: Tài khoản + Tiền mặt) & Thu - Chi Hôm Nay */}
+          <div className="p-4 rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-gradient-to-br from-emerald-50/60 via-teal-50/40 to-blue-50/30 dark:from-emerald-950/25 dark:to-blue-950/15 flex flex-col justify-between">
             <div>
-              <div className="flex justify-between items-center mb-1.5">
+              <div className="flex justify-between items-center mb-1">
                 <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
-                  <Wallet className="w-4 h-4 text-emerald-600" /> {livingJar?.name || 'Hũ Sinh Hoạt Hàng Ngày'}
+                  <Wallet className="w-4 h-4 text-emerald-600" /> 💰 Số Tiền Hiện Có (Ví thực tế)
                 </span>
                 <div className="flex items-center gap-1.5">
                   {livingJar && (
@@ -670,19 +670,19 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
                         setIsJarEditorOpen(true)
                       }}
                       className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 bg-white/80 dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-700 hover:text-blue-600 transition cursor-pointer"
-                      title="Cập nhật số dư Ví Sinh Hoạt hiện có"
+                      title="Cập nhật Số Tiền Hiện Có (hoặc nhắn thẳng cho Bot Telegram)"
                     >
-                      <Edit3 className="w-3 h-3" /> Sửa số dư
+                      <Edit3 className="w-3 h-3" /> Cập nhật
                     </button>
                   )}
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Tự động đồng bộ với Telegram AI" />
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Đồng bộ trực tiếp với Chat AI Telegram" />
                 </div>
               </div>
               <div className="flex items-baseline justify-between gap-2 mb-2">
                 <span
                   className={`text-xl font-extrabold font-mono ${
                     livingBalanceNow >= 0
-                      ? 'text-slate-900 dark:text-slate-100'
+                      ? 'text-emerald-700 dark:text-emerald-300'
                       : 'text-rose-600 dark:text-rose-400'
                   }`}
                 >
@@ -696,12 +696,12 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
                   Sổ thu chi →
                 </button>
               </div>
-              <div className="flex items-center justify-between text-[11px] px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/60">
+              <div className="flex items-center justify-between text-[11px] px-2.5 py-1.5 rounded-lg bg-white/85 dark:bg-slate-800/75 border border-slate-200/70 dark:border-slate-700/60">
                 <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                  Thu nay: +{todayRealIncome.toLocaleString('vi-VN')}đ
+                  🛵 Thu nay: +{todayRealIncome.toLocaleString('vi-VN')}đ
                 </span>
                 <span className="text-rose-600 dark:text-rose-400 font-semibold">
-                  Chi nay: -{todayRealExpense.toLocaleString('vi-VN')}đ
+                  🍜 Chi nay: -{todayRealExpense.toLocaleString('vi-VN')}đ
                 </span>
               </div>
             </div>

@@ -216,8 +216,27 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
         </div>
       </div>
 
-      {/* 3 KPI Cards: Kiếm được / Đã tiêu / Còn lại & Số dư Sinh Hoạt */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+      {/* 4 KPI Cards: SỐ TIỀN HIỆN CÓ + Kiếm được + Đã tiêu + Chênh lệch ròng */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="p-4 rounded-xl border-2 border-amber-300/80 dark:border-amber-700/60 bg-gradient-to-br from-amber-50/70 to-emerald-50/40 dark:from-amber-950/25 dark:to-emerald-950/20">
+          <div className="flex items-center justify-between text-xs font-bold text-amber-800 dark:text-amber-300 mb-1">
+            <span>💰 Số Tiền Hiện Có</span>
+            <Wallet className="w-4 h-4 text-amber-600" />
+          </div>
+          <div
+            className={`text-xl font-extrabold font-mono ${
+              livingBalance >= 0
+                ? 'text-emerald-700 dark:text-emerald-300'
+                : 'text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {livingBalance.toLocaleString('vi-VN')}đ
+          </div>
+          <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+            Đồng bộ tự động khi báo tiền / chạy ship trên Telegram
+          </div>
+        </div>
+
         <div className="p-4 rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20">
           <div className="flex items-center justify-between text-xs font-bold text-emerald-700 dark:text-emerald-300 mb-1">
             <span>Kiếm được ({selectedDate === todayYmd ? 'Hôm nay' : selectedDate})</span>
@@ -225,6 +244,9 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
           </div>
           <div className="text-xl font-extrabold font-mono text-emerald-700 dark:text-emerald-300">
             +{todayIncome.toLocaleString('vi-VN')}đ
+          </div>
+          <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+            Nhắn Tele: &quot;nay chạy ship được 300k&quot;
           </div>
         </div>
 
@@ -235,6 +257,9 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
           </div>
           <div className="text-xl font-extrabold font-mono text-rose-600 dark:text-rose-400">
             -{todayExpense.toLocaleString('vi-VN')}đ
+          </div>
+          <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+            Nhắn Tele: &quot;nay tiêu 45k ăn phở&quot;
           </div>
         </div>
 
@@ -253,8 +278,8 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
             {todayNet >= 0 ? '+' : ''}
             {todayNet.toLocaleString('vi-VN')}đ
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-            Quỹ Sinh Hoạt hiện có: <b>{livingBalance.toLocaleString('vi-VN')}đ</b>
+          <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+            Tự cộng/trừ thẳng vào Số Tiền Hiện Có
           </div>
         </div>
       </div>

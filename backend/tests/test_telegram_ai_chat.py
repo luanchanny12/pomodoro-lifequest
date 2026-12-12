@@ -43,12 +43,19 @@ def tg_ai_user():
             db.commit()
             db.refresh(user)
 
+        from app.models import FinancialSubGoal, SchoolClassAttendance, SchoolClassSchedule, StudyGoal, StudySessionLog
+
         chat_id = "8887776661"
         db.query(TelegramChatMessage).filter(TelegramChatMessage.chat_id == chat_id).delete()
         db.query(DailyMatrixTask).filter(DailyMatrixTask.user_id == user.id).delete()
         db.query(GigShiftPlan).filter(GigShiftPlan.user_id == user.id).delete()
         db.query(JarTransaction).filter(JarTransaction.user_id == user.id).delete()
+        db.query(FinancialSubGoal).filter(FinancialSubGoal.user_id == user.id).delete()
         db.query(FinancialJar).filter(FinancialJar.user_id == user.id).delete()
+        db.query(StudySessionLog).filter(StudySessionLog.user_id == user.id).delete()
+        db.query(StudyGoal).filter(StudyGoal.user_id == user.id).delete()
+        db.query(SchoolClassAttendance).filter(SchoolClassAttendance.user_id == user.id).delete()
+        db.query(SchoolClassSchedule).filter(SchoolClassSchedule.user_id == user.id).delete()
 
         ns = db.query(NotificationSetting).filter(NotificationSetting.user_id == user.id).first()
         if not ns:
@@ -870,6 +877,183 @@ def test_set_jar_balance_and_daily_cashflow_web_sync(tg_ai_user, monkeypatch):
     )
     cf_after_undo = client.get("/api/finance/daily-cashflow", headers=headers).json()
     assert cf_after_undo["living_jar_balance"] == -150000
+
+
+def test_zero_manual_entry_gig_ship_study_attendance_allocate_and_anti_hallucination(tg_ai_user, monkeypatch):
+    """
+    Kiểm tra trọn bộ tác vụ 'nhắn Telegram cập nhật thẳng lên Web khỏi cần nhập tay':
+    1. Chốt chặn chống AI báo cập nhật ảo: Nếu Gemini trả về 'Tui đã cập nhật số dư 770k vào hệ thống rồi' nhưng quên sinh actions=[],
+       hệ thống tự động cứu hộ và cập nhật thật Số Tiền Hiện Có = 770,000đ trên Web!
+    2. Nhắn chạy ship kiếm được tiền ('nay chạy ship kiếm được 320k cập nhật luôn đi') -> tự chốt Lịch Ca Chạy trên Web,
+       cộng Số Tiền Hiện Có từ 770k lên 1,090,000đ, và ghi Kiếm được hôm nay = +320,000đ (kèm Hoàn tác).
+    3. Trích tiền góp mục tiêu con (ALLOCATE_TO_GOAL), ghi giờ tự học (LOG_STUDY_SESSION), điểm danh đi học (MARK_CLASS_ATTENDANCE)
+       và xóa việc thừa (DELETE_TASK) đều đồng bộ tức thì với các API của Web.
+    """
+    from app.models import SchoolClassSchedule, StudyGoal
+    from app.routers.focus import telegram_chat as tg_router
+    from app.services import telegram_ai_service as ai_svc
+
+    sent_messages = []
+    edited_messages = []
+
+    monkeypatch.setattr(tg_router, "send_telegram_chat_action", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(tg_router, "answer_telegram_callback", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(
+        tg_router,
+        "send_telegram_interactive_msg",
+        lambda tok, cid, txt, reply_markup=None, parse_mode="HTML": (
+            sent_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+    monkeypatch.setattr(
+        tg_router,
+        "edit_telegram_msg",
+        lambda tok, cid, mid, txt, reply_markup=None: (
+            edited_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+
+    headers = tg_ai_user["headers"]
+    chat_id = int(tg_ai_user["chat_id"])
+    uid = tg_ai_user["user_id"]
+    today = vn_today()
+
+    # 1. Giả lập Gemini lỡ trả về câu 'Tui đã cập nhật...' nhưng để actions=[] (đúng lỗi ảnh chụp của người dùng)
+    monkeypatch.setattr(
+        ai_svc,
+        "call_gemini_telegram_agent",
+        lambda *a, **kw: {
+            "reply": "Tui đã cập nhật số dư thực tế tổng cộng 770k vào hệ thống rồi nha Luân!",
+            "actions": [],
+        },
+    )
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 950001,
+            "message": {
+                "message_id": 51,
+                "chat": {"id": chat_id},
+                "text": "ghi vào đi đó là số tiền hiện có là 770k",
+            },
+        },
+    )
+    cf1 = client.get("/api/finance/daily-cashflow", headers=headers).json()
+    assert cf1["living_jar_balance"] == 770000
+
+    # 2. Nhắn chạy ship kiếm được 320k -> tự tạo & chốt ca chạy hôm nay trên Web + cộng Số Tiền Hiện Có = 1,090,000đ
+    monkeypatch.setattr(ai_svc, "call_gemini_telegram_agent", lambda *a, **kw: None)
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 950002,
+            "message": {
+                "message_id": 52,
+                "chat": {"id": chat_id},
+                "text": "nay chạy ship kiếm được 320k cập nhật luôn cho tôi nhé",
+            },
+        },
+    )
+    cf2 = client.get("/api/finance/daily-cashflow", headers=headers).json()
+    assert cf2["living_jar_balance"] == 1090000
+    assert cf2["today_income"] == 320000
+    shifts_web = client.get("/api/finance/gig-shifts", headers=headers).json()
+    assert any(s["status"] == "completed" and s["earned_amount"] == 320000 for s in shifts_web)
+
+    # 3. Chuẩn bị 1 mục tiêu con 'Mua giày cho bố' (1tr), 1 mục tiêu học '700 giờ học tiếng anh', 1 lớp học hôm nay & 1 task
+    jars = client.get("/api/finance/jars", headers=headers).json()
+    tet_jar = next(j for j in jars if j["jar_type"] == "TET")
+    sg_res = client.post(
+        f"/api/finance/jars/{tet_jar['id']}/sub-goals",
+        headers=headers,
+        json={"title": "Mua giày cho bố", "target_amount": 1000000, "is_completed": False, "icon": "👟"},
+    )
+    sg_id = sg_res.json()["id"]
+
+    goal_res = client.post(
+        "/api/focus/goals",
+        headers=headers,
+        json={"title": "700 giờ học tiếng anh", "target_hours": 700, "category": "Ngoại ngữ"},
+    )
+    goal_id = goal_res.json()["id"]
+
+    task_res = client.post(
+        "/api/focus/matrix",
+        headers=headers,
+        json={"title": "Việc nháp cần xóa", "quadrant": 2, "date": today.isoformat()},
+    )
+    del_task_id = task_res.json()["id"]
+
+    db = SessionLocal()
+    sched_id = None
+    try:
+        sc = SchoolClassSchedule(
+            user_id=uid,
+            school_name="Đại học Phenikaa",
+            course_name="Quản trị dự án CNTT",
+            day_of_week=today.weekday() + 2,
+            start_time="07:00",
+            end_time="09:40",
+            room="A4-502",
+            start_date=today - datetime.timedelta(days=7),
+            end_date=today + datetime.timedelta(days=30),
+            is_active=True,
+        )
+        db.add(sc)
+        db.commit()
+        db.refresh(sc)
+        sched_id = sc.id
+    finally:
+        db.close()
+
+    # Thực thi combo 4 tác vụ trong 1 lượt chat với Gemini: trích quỹ + ghi giờ học + điểm danh đi học + xóa việc nháp
+    monkeypatch.setattr(
+        ai_svc,
+        "call_gemini_telegram_agent",
+        lambda *a, **kw: {
+            "reply": "Quá đỉnh Luân ơi! Tui đã trích 200k vào quỹ Mua giày cho bố, cộng 2.5h học tiếng Anh, điểm danh môn Quản trị dự án và dọn việc nháp trên Web cho Luân rồi nha!",
+            "actions": [
+                {"mode": "EXECUTE", "type": "ALLOCATE_TO_GOAL", "title": "Mua giày cho bố", "amount": 200000},
+                {"mode": "EXECUTE", "type": "LOG_STUDY_SESSION", "title": "tiếng anh", "hours": 2.5},
+                {"mode": "EXECUTE", "type": "MARK_CLASS_ATTENDANCE", "title": "Quản trị dự án", "attendance_status": "attended"},
+                {"mode": "EXECUTE", "type": "DELETE_TASK", "title": "Việc nháp cần xóa"},
+            ],
+        },
+    )
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 950003,
+            "message": {
+                "message_id": 53,
+                "chat": {"id": chat_id},
+                "text": "trích 200k vào quỹ mua giày cho bố, cộng 2.5h tiếng anh, điểm danh quản trị dự án và xóa việc nháp giúp tôi",
+            },
+        },
+    )
+
+    # Xác minh toàn bộ trên các API của Web
+    cf3 = client.get("/api/finance/daily-cashflow", headers=headers).json()
+    assert cf3["living_jar_balance"] == 890000  # 1,090,000 - 200,000
+
+    jars3 = client.get("/api/finance/jars", headers=headers).json()
+    tet3 = next(j for j in jars3 if j["id"] == tet_jar["id"])
+    sg3 = next(s for s in tet3["sub_goals"] if s["id"] == sg_id)
+    assert sg3["saved_amount"] == 200000
+
+    goals3 = client.get("/api/focus/goals", headers=headers).json()
+    g3 = next(g for g in goals3 if g["id"] == goal_id)
+    assert g3["current_hours"] == 2.5
+
+    att3 = client.get(
+        f"/api/finance/school-attendance?start_date={today.isoformat()}&end_date={today.isoformat()}",
+        headers=headers,
+    ).json()
+    assert any(a["schedule_id"] == sched_id and a["status"] == "attended" for a in att3["items"])
+
+    tasks3 = client.get(f"/api/focus/matrix?date={today.isoformat()}", headers=headers).json()
+    assert all(t["id"] != del_task_id for t in tasks3)
+
 
 
 

@@ -13,6 +13,7 @@ from app.cache import invalidate_user_cache
 from app.models import (
     DailyMatrixTask,
     FinancialJar,
+    FinancialSubGoal,
     GigShiftPlan,
     JarTransaction,
     NotificationSetting,
@@ -328,26 +329,29 @@ def build_user_live_context(
     )
     plan = db.query(TetEarningPlan).filter(TetEarningPlan.user_id == uid).first()
     if jars:
+        living_j = next((j for j in jars if j.jar_type == "LIVING"), None)
         j_lines = []
+        if living_j:
+            j_lines.append(
+                f"- 💰 SỐ TIỀN HIỆN CÓ (Ví thực tế đang cầm: Tài khoản + Tiền mặt - {living_j.name}): {int(living_j.current_balance or 0):,}đ"
+            )
         if plan and plan.plan_name:
             skill_focus = f" | Kỹ năng trọng tâm: {plan.primary_skill_focus}" if plan.primary_skill_focus else ""
             j_lines.append(f"- Kế hoạch tài chính: {plan.plan_name}{skill_focus}")
         for j in jars:
+            if j.jar_type == "LIVING":
+                continue
             sub_saved = sum(float(sg.saved_amount or 0) for sg in (j.sub_goals or []))
-            eff_bal = (
-                max(0.0, float(j.current_balance or 0)) + sub_saved
-                if j.jar_type != "LIVING"
-                else float(j.current_balance or 0)
-            )
+            eff_bal = max(0.0, float(j.current_balance or 0)) + sub_saved
             j_lines.append(
-                f"- {j.icon or '🏺'} {j.name} ({j.jar_type}): hiện có {int(eff_bal):,}đ / mục tiêu {int(j.target_amount or 0):,}đ"
+                f"- {j.icon or '🏺'} {j.name} ({j.jar_type}): đã tích lũy {int(eff_bal):,}đ / mục tiêu {int(j.target_amount or 0):,}đ (tiền mặt trong hũ: {int(j.current_balance or 0):,}đ)"
             )
-            for sg in (j.sub_goals or [])[:6]:
+            for sg in (j.sub_goals or [])[:8]:
                 st = "✅ Đã xong" if sg.is_completed else "⏳ Đang góp"
                 j_lines.append(
                     f"   • Mục tiêu con [{st}] {sg.title}: {int(sg.saved_amount or 0):,}đ / {int(sg.target_amount or 0):,}đ"
                 )
-        sections.append("\n[TÀI CHÍNH & CÁC HŨ CỦA TÀI KHOẢN]:\n" + "\n".join(j_lines))
+        sections.append("\n[SỐ TIỀN HIỆN CÓ & CÁC HŨ MỤC TIÊU CỦA TÀI KHOẢN]:\n" + "\n".join(j_lines))
     else:
         sections.append("\n[TÀI CHÍNH & CÁC HŨ CỦA TÀI KHOẢN]:\n- Tài khoản chưa khởi tạo hũ tài chính nào.")
 
@@ -438,15 +442,22 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
                             "ADD_TASK",
                             "RESCHEDULE_TASK",
                             "COMPLETE_TASK",
+                            "DELETE_TASK",
                             "LOG_EXPENSE",
                             "LOG_INCOME",
                             "SET_JAR_BALANCE",
                             "ADD_GIG_SHIFT",
+                            "COMPLETE_GIG_SHIFT",
+                            "ALLOCATE_TO_GOAL",
+                            "LOG_STUDY_SESSION",
+                            "MARK_CLASS_ATTENDANCE",
                         ],
                     },
                     "title": {"type": "string"},
                     "amount": {"type": "number"},
+                    "hours": {"type": "number"},
                     "target_jar": {"type": "string"},
+                    "attendance_status": {"type": "string"},
                     "date": {"type": "string"},
                     "start_time": {"type": "string"},
                     "end_time": {"type": "string"},
@@ -487,15 +498,21 @@ def call_gemini_telegram_agent(
         f"- Mọi lời khuyên về lịch trình, mục tiêu, học tập, tài chính PHẢI bám sát đúng dữ liệu thật của riêng tài khoản {friendly_name} ở phần HỒ SƠ THỰC TẾ bên dưới.\n"
         f"- TUYỆT ĐỐI CẤM TỰ BỊA môn học, tên trường, phòng học, khung giờ, số dư tiền hay công việc không có trong hồ sơ! Nếu tài khoản chưa có lịch trường hoặc không có ca chạy, tuyệt đối không gán ghép chuyện đi học Phenikaa hay đi chạy xe cho họ.\n"
         f"- Nếu {friendly_name} tiết lộ một thông tin/thói quen cá nhân mới đáng nhớ lâu dài (VD: 'tui chỉ học vào được tầm khuya', 'tui đang làm thêm ở quán cafe', 'tui là sinh viên NEU'), hãy ghi tóm tắt 1 câu ngắn vào `personal_memory_to_save`.\n\n"
-        f"=== 3. BẮT HÀNH ĐỘNG ĐƠN & ĐA TÁC VỤ TRONG 1 CÂU (`SUGGEST` vs `EXECUTE`) ===\n"
-        f"- Nếu 1 câu có NHIỀU khoản chi/thu hoặc NHIỀU việc (VD: 'nay tôi tiêu 100k uống nước 50k cho hộp cóc'), hãy tách đầy đủ thành NHIỀU phần tử trong `actions` (100000 'Uống nước' và 50000 'Hộp cóc').\n"
-        f"- Khi {friendly_name} nói số tiền thực tế ĐANG CÓ / HIỆN CÒN trong người, ví hoặc tài khoản (VD: 'hiện tại trong tài khoản tôi có 660k và tiền mặt 110k', 'số dư hiện có là 770k', 'cập nhật lại hũ sinh hoạt đang có 770k'), hãy dùng `type: 'SET_JAR_BALANCE'` với tổng số tiền thực tế (`amount: 770000`, `title: '660k tài khoản + 110k tiền mặt'`, `target_jar: 'LIVING'` hoặc tên hũ tương ứng).\n"
-        f"- Nếu {friendly_name} chỉ định rõ hũ (VD: 'nạp 500k vào Hũ Tết', 'chi 200k từ Hũ Kỹ Năng'), điền `target_jar` là tên hũ hoặc mã hũ (`'TET'`, `'LIVING'`, `'SKILL'`, `'EMERGENCY'`). Mặc định để `'LIVING'`.\n"
-        f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện/than vãn/chia sẻ tự nhiên ('nay tiêu 100k uống nước 50k hộp cóc', 'hiện tại trong người tui đang có 770k'): hỏi khéo xem {friendly_name} có muốn tui ghi sổ / đồng bộ số dư luôn không.\n"
-        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} ra lệnh trực tiếp ('ghi vào đi...', 'cập nhật luôn cho tui...', 'thêm lịch tối nay...', 'dời bài A sang mai đi') HOẶC khi {friendly_name} vừa nhắn 'ừ / ok / chốt đi / ghi vào đi' xác nhận gợi ý ngay trước.\n"
-        f"- QUY TẮC SỐNG CÒN: TUYỆT ĐỐI CẤM nói trong `reply` rằng 'Tui đã ghi / đã cập nhật vào hệ thống rồi' mà lại để `actions: []`! Đã nói là đã ghi/cập nhật thì BẮT BUỘC phải phát sinh phần tử tương ứng trong `actions` để Web đồng bộ 100%!\n"
-        f"- Với câu chat/hỏi bài/tâm sự không cần ghi dữ liệu, để `actions: []`.\n"
-        f"- Quy đổi tiền chuẩn VNĐ nguyên: 45k -> 45000, 100k -> 100000, 770k -> 770000, 1tr5 -> 1500000. Ngày chuẩn `YYYY-MM-DD`.\n\n"
+        f"=== 3. TỰ ĐỘNG CẬP NHẬT TRỌN BỘ TÁC VỤ LÊN WEB KHỎI CẦN NHẬP TAY (`SUGGEST` vs `EXECUTE`) ===\n"
+        f"- Mục tiêu cốt lõi: Giúp {friendly_name} chỉ cần nhắn tin trên Telegram là MỌI TÁC VỤ đều được đồng bộ 100% lên Web, không phải mở Web nhập tay:\n"
+        f"  1) Báo chạy ship / làm thêm ĐÃ KIẾM ĐƯỢC tiền hôm nay (VD: 'nay chạy ship kiếm được 320k', 'chốt ca chạy nay được 400k'): dùng `COMPLETE_GIG_SHIFT` (`amount: 320000`, `title: 'Ca chạy ship'`, `date: YYYY-MM-DD`) — hệ thống sẽ vừa chốt Lịch Ca Chạy trên Web, vừa cộng tiền vào **Số Tiền Hiện Có** (hoặc quỹ mục tiêu liên kết) và Sổ Thu Chi hôm nay!\n"
+        f"  2) Lên lịch ca chạy cho ngày tới (VD: 'mai lên ca chạy 10h-14h kiếm 400k đóng quỹ bóng'): dùng `ADD_GIG_SHIFT`.\n"
+        f"  3) Báo **Số tiền hiện có** thực tế đang cầm (tài khoản + tiền mặt, VD: 'hiện có 770k', 'trong tài khoản có 660k tiền mặt 110k'): dùng `SET_JAR_BALANCE` (`amount: 770000`, `target_jar: 'LIVING'`).\n"
+        f"  4) Báo tiêu tiền (1 hoặc nhiều khoản trong 1 câu, VD: 'tiêu 100k uống nước 50k hộp cóc'): tách đủ từng khoản `LOG_EXPENSE` trừ vào Số Tiền Hiện Có.\n"
+        f"  5) Báo thu nhập khác (lương, thưởng, phụ cấp... không phải ca chạy ship): dùng `LOG_INCOME`.\n"
+        f"  6) Trích từ Số Tiền Hiện Có bỏ vào Hũ tiết kiệm hoặc Mục tiêu con (VD: 'trích 200k góp vào quỹ mua giày cho bố'): dùng `ALLOCATE_TO_GOAL` (`amount: 200000`, `title: 'Mua giày cho bố'`, `target_jar: 'TET'`).\n"
+        f"  7) Thêm việc (`ADD_TASK`), dời việc sang ngày khác (`RESCHEDULE_TASK`), báo xong việc (`COMPLETE_TASK`), xóa việc thừa (`DELETE_TASK`).\n"
+        f"  8) Báo giờ tự học cho mục tiêu lớn (VD: 'nay ngồi học tiếng anh được 2 tiếng rưỡi'): dùng `LOG_STUDY_SESSION` (`title: 'tiếng anh'`, `hours: 2.5`).\n"
+        f"  9) Điểm danh đã đi học hoặc báo nghỉ môn trên trường (VD: 'sáng nay đi học Quản trị dự án rồi', 'chiều nay nghỉ môn Python'): dùng `MARK_CLASS_ATTENDANCE` (`title: 'Quản trị dự án'`, `attendance_status: 'attended'` hoặc `'cancelled'`).\n"
+        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} báo kết quả trực tiếp / ra lệnh cập nhật ('nay chạy ship được 320k cập nhật đi', 'ghi vào đi...', 'cập nhật giúp tui...', 'xong việc B rồi', 'đi học môn X rồi') HOẶC nhắn 'ừ / ok / chốt đi / ghi đi' đồng ý với gợi ý ngay trước.\n"
+        f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện tâm sự tự nhiên ('nay đi uống nước hết 100k với 50k hộp cóc', 'chắc dời bài python sang mai'): hỏi khéo để {friendly_name} bấm 1 nút chốt ngay bên dưới.\n"
+        f"- QUY TẮC SỐNG CÒN: TUYỆT ĐỐI CẤM nói trong `reply` rằng 'Tui đã ghi / đã cập nhật vào hệ thống rồi' mà lại để `actions: []`! Đã nói là ghi/cập nhật thì BẮT BUỘC phải sinh `actions` tương ứng!\n"
+        f"- Quy đổi tiền chuẩn VNĐ nguyên: 45k -> 45000, 320k -> 320000, 770k -> 770000, 1tr5 -> 1500000. Ngày chuẩn `YYYY-MM-DD`.\n\n"
         f"=== HỒ SƠ THỰC TẾ CỦA RIÊNG TÀI KHOẢN {friendly_name.upper()} ===\n{live_context}"
     )
 
@@ -647,6 +664,28 @@ def build_fallback_agent_response(
                     "title": desc[:120],
                     "amount": total_amt,
                     "target_jar": "LIVING",
+                }
+            ],
+        }
+
+    gig_earn_clues = ("chạy ship", "đi ship", "chạy xe", "chốt ca", "chạy được", "ship được")
+    if clauses and any(w in low for w in gig_earn_clues):
+        total_amt = sum(a for a, _ in clauses)
+        direct_cmd = any(w in low for w in ("ghi", "cập nhật", "chốt", "nhập", "vào đi"))
+        mode = "EXECUTE" if direct_cmd else "SUGGEST"
+        desc = clauses[0][1] if clauses[0][1] and clauses[0][1].lower() != "khoản ghi nhận" else "Ca chạy ship hôm nay"
+        return {
+            "reply": (
+                f"Đỉnh quá {friendly_name} ơi! 🛵 Tui đã chốt ca chạy ship **+{int(total_amt):,}đ** hôm nay và cộng luôn vào **Số Tiền Hiện Có** trên Web cho {friendly_name} rồi nha!"
+                if mode == "EXECUTE"
+                else f"Quá năng suất luôn {friendly_name} ơi! 🛵 Nay chạy ship kiếm được **+{int(total_amt):,}đ** hả, để tui chốt ca chạy hôm nay và cộng thẳng vào **Số Tiền Hiện Có** trên Web cho {friendly_name} luôn nhé?"
+            ),
+            "actions": [
+                {
+                    "mode": mode,
+                    "type": "COMPLETE_GIG_SHIFT",
+                    "title": desc[:120],
+                    "amount": total_amt,
                 }
             ],
         }
@@ -873,6 +912,46 @@ def execute_single_ai_action(
             "summary": f"Đã đánh dấu hoàn thành: {matched.title}",
         }
 
+    if act_type == "DELETE_TASK":
+        if not raw_title:
+            return None
+        norm_target = _normalize_task_title(raw_title)
+        candidates = (
+            db.query(DailyMatrixTask)
+            .filter(
+                DailyMatrixTask.user_id == uid if uid else DailyMatrixTask.user_id.is_(None),
+                DailyMatrixTask.date >= today - datetime.timedelta(days=3),
+            )
+            .order_by(DailyMatrixTask.date.desc(), DailyMatrixTask.id.desc())
+            .all()
+        )
+        matched = None
+        for c in candidates:
+            norm_c = _normalize_task_title(c.title)
+            if norm_c and (norm_target in norm_c or norm_c in norm_target):
+                matched = c
+                break
+        if not matched:
+            return None
+        snapshot = {
+            "title": matched.title,
+            "description": matched.description,
+            "date": matched.date.isoformat() if matched.date else today.isoformat(),
+            "quadrant": matched.quadrant,
+            "is_completed": bool(matched.is_completed),
+        }
+        del_id = matched.id
+        db.delete(matched)
+        db.commit()
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "DELETE_TASK",
+            "record_id": del_id,
+            "snapshot": snapshot,
+            "summary": f"Đã xóa việc '{snapshot['title']}' khỏi Ma trận trên Web",
+        }
+
     if act_type == "LOG_EXPENSE":
         amt = round(abs(float(action.get("amount") or 0)), 0)
         if amt <= 0 or amt > 500_000_000:
@@ -1003,6 +1082,347 @@ def execute_single_ai_action(
             "summary": f"Đã lên lịch ca chạy {s_date.strftime('%d/%m')} ({s_time}-{e_time}): {sp.title}{amt_label}",
         }
 
+    if act_type == "COMPLETE_GIG_SHIFT":
+        amt = round(abs(float(action.get("amount") or 0)), 0)
+        if amt <= 0 or amt > 500_000_000:
+            return None
+        s_date = _parse_safe_iso_date(action.get("date"), today)
+        planned_list = (
+            db.query(GigShiftPlan)
+            .filter(
+                GigShiftPlan.user_id == uid if uid else GigShiftPlan.user_id.is_(None),
+                GigShiftPlan.shift_date == s_date,
+                GigShiftPlan.status == "planned",
+            )
+            .order_by(GigShiftPlan.start_time.asc())
+            .all()
+        )
+        matched_sp = None
+        if planned_list and raw_title:
+            nt = _normalize_task_title(raw_title)
+            for cand in planned_list:
+                nc = _normalize_task_title(cand.title)
+                if nc and nt and (nt in nc or nc in nt):
+                    matched_sp = cand
+                    break
+        if not matched_sp and planned_list:
+            matched_sp = planned_list[0]
+
+        created_new_shift = False
+        if not matched_sp:
+            created_new_shift = True
+            matched_sp = GigShiftPlan(
+                user_id=uid,
+                shift_date=s_date,
+                title=(raw_title or "Ca chạy ship")[:140],
+                icon="🛵",
+                start_time="10:00",
+                end_time="14:00",
+                target_amount=amt,
+                earned_amount=amt,
+                purpose_type="EXPENSE_EVENT",
+                status="completed",
+                completed_at=now,
+                is_expense_settled=False,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(matched_sp)
+            db.flush()
+            dest_jar = _resolve_target_jar(db, uid, action.get("target_jar"))
+            dest_jar.current_balance = round(float(dest_jar.current_balance or 0) + amt, 0)
+            dest_jar.updated_at = now
+            tx = JarTransaction(
+                jar_id=dest_jar.id,
+                user_id=uid,
+                amount=amt,
+                transaction_type="INCOME_GIG",
+                category="chay_ship",
+                description=f"Chạy ship ({s_date.strftime('%d/%m')}): {matched_sp.title}",
+                transaction_time=now,
+            )
+            db.add(tx)
+            db.commit()
+            db.refresh(matched_sp)
+            db.refresh(tx)
+            invalidate_user_cache(user)
+            return {
+                "status": "EXECUTED",
+                "type": "COMPLETE_GIG_SHIFT",
+                "record_id": matched_sp.id,
+                "created_new_shift": True,
+                "tx_id": tx.id,
+                "jar_id": dest_jar.id,
+                "amount": amt,
+                "summary": f"Đã chốt ca chạy +{int(amt):,}đ ({matched_sp.title}) -> Số tiền hiện có ({dest_jar.name}): {int(dest_jar.current_balance):,}đ",
+            }
+
+        # Nếu có sẵn ca chạy planned trên Web
+        matched_sp.earned_amount = amt
+        matched_sp.status = "completed"
+        matched_sp.completed_at = now
+        matched_sp.updated_at = now
+
+        if matched_sp.purpose_type == "SAVINGS_GOAL" and matched_sp.linked_sub_goal_id:
+            sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == matched_sp.linked_sub_goal_id).first()
+            if sg:
+                prev_sg_saved = float(sg.saved_amount or 0)
+                prev_sg_done = bool(sg.is_completed)
+                sg.saved_amount = round(prev_sg_saved + amt, 0)
+                if sg.target_amount and sg.saved_amount >= sg.target_amount:
+                    sg.is_completed = True
+                    sg.completed_at = sg.completed_at or now
+                sg.updated_at = now
+                tx = JarTransaction(
+                    jar_id=sg.jar_id,
+                    user_id=uid,
+                    amount=amt,
+                    transaction_type="INCOME_GIG",
+                    category="ca_chay_muc_tieu",
+                    description=f"Ca chạy ({matched_sp.title}) -> Góp vào '{sg.title}'",
+                    transaction_time=now,
+                )
+                db.add(tx)
+                db.commit()
+                db.refresh(tx)
+                invalidate_user_cache(user)
+                return {
+                    "status": "EXECUTED",
+                    "type": "COMPLETE_GIG_SHIFT",
+                    "record_id": matched_sp.id,
+                    "created_new_shift": False,
+                    "tx_id": tx.id,
+                    "sub_goal_id": sg.id,
+                    "prev_sub_saved": prev_sg_saved,
+                    "prev_sub_done": prev_sg_done,
+                    "amount": amt,
+                    "summary": f"Đã chốt ca '{matched_sp.title}' +{int(amt):,}đ -> Góp vào '{sg.title}' ({int(sg.saved_amount):,}đ/{int(sg.target_amount):,}đ)",
+                }
+
+        dest_jar = (
+            db.query(FinancialJar).filter(FinancialJar.id == matched_sp.linked_jar_id).first()
+            if (matched_sp.purpose_type == "SAVINGS_GOAL" and matched_sp.linked_jar_id)
+            else _resolve_target_jar(db, uid, action.get("target_jar"))
+        ) or _ensure_living_jar(db, uid)
+        dest_jar.current_balance = round(float(dest_jar.current_balance or 0) + amt, 0)
+        dest_jar.updated_at = now
+        tx = JarTransaction(
+            jar_id=dest_jar.id,
+            user_id=uid,
+            amount=amt,
+            transaction_type="INCOME_GIG",
+            category="ca_chay_su_kien",
+            description=f"Chốt ca chạy: {matched_sp.title}",
+            transaction_time=now,
+        )
+        db.add(tx)
+        db.commit()
+        db.refresh(tx)
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "COMPLETE_GIG_SHIFT",
+            "record_id": matched_sp.id,
+            "created_new_shift": False,
+            "tx_id": tx.id,
+            "jar_id": dest_jar.id,
+            "amount": amt,
+            "summary": f"Đã chốt ca '{matched_sp.title}' +{int(amt):,}đ -> {dest_jar.name}: {int(dest_jar.current_balance):,}đ",
+        }
+
+    if act_type == "ALLOCATE_TO_GOAL":
+        amt = round(abs(float(action.get("amount") or 0)), 0)
+        if amt <= 0 or amt > 500_000_000:
+            return None
+        living = _ensure_living_jar(db, uid)
+        living.current_balance = round(float(living.current_balance or 0) - amt, 0)
+        living.updated_at = now
+
+        # Tìm mục tiêu con đang hoạt động khớp tên trước (chỉ khớp mục tiêu thuộc Hũ đang tồn tại, ưu tiên chưa xong)
+        all_sgs = (
+            db.query(FinancialSubGoal)
+            .join(FinancialJar, FinancialSubGoal.jar_id == FinancialJar.id)
+            .filter(FinancialSubGoal.user_id == uid)
+            .order_by(FinancialSubGoal.is_completed.asc(), FinancialSubGoal.id.desc())
+            .all()
+        )
+        matched_sg = None
+        if raw_title:
+            nt = _normalize_task_title(raw_title)
+            for sg in all_sgs:
+                ns = _normalize_task_title(sg.title)
+                if ns and nt and (nt in ns or ns in nt):
+                    matched_sg = sg
+                    break
+
+        if matched_sg:
+            prev_saved = float(matched_sg.saved_amount or 0)
+            prev_done = bool(matched_sg.is_completed)
+            matched_sg.saved_amount = round(prev_saved + amt, 0)
+            if matched_sg.target_amount and matched_sg.saved_amount >= matched_sg.target_amount:
+                matched_sg.is_completed = True
+                matched_sg.completed_at = matched_sg.completed_at or now
+            matched_sg.updated_at = now
+            tx = JarTransaction(
+                jar_id=living.id,
+                user_id=uid,
+                amount=-amt,
+                transaction_type="SUBGOAL_ALLOCATE",
+                category="muc_tieu_con",
+                description=f"Trích vào mục tiêu '{matched_sg.title}'",
+                transaction_time=now,
+            )
+            db.add(tx)
+            db.commit()
+            db.refresh(tx)
+            invalidate_user_cache(user)
+            return {
+                "status": "EXECUTED",
+                "type": "ALLOCATE_TO_GOAL",
+                "record_id": tx.id,
+                "source_jar_id": living.id,
+                "sub_goal_id": matched_sg.id,
+                "prev_sub_saved": prev_saved,
+                "prev_sub_done": prev_done,
+                "amount": amt,
+                "summary": f"Đã trích {int(amt):,}đ từ Số Tiền Hiện Có vào '{matched_sg.title}' ({int(matched_sg.saved_amount):,}đ/{int(matched_sg.target_amount):,}đ)",
+            }
+
+        dest_jar = _resolve_target_jar(db, uid, action.get("target_jar") or raw_title or "TET")
+        if dest_jar.id == living.id:
+            from app.routers.focus.finance_jars import _get_or_create_default_jars
+            all_j = _get_or_create_default_jars(db, uid)
+            dest_jar = next((j for j in all_j if j.jar_type == "TET"), dest_jar)
+        dest_jar.current_balance = round(float(dest_jar.current_balance or 0) + amt, 0)
+        dest_jar.updated_at = now
+        tx = JarTransaction(
+            jar_id=living.id,
+            user_id=uid,
+            amount=-amt,
+            transaction_type="TRANSFER",
+            category="chuyen_hu",
+            description=f"Trích sang {dest_jar.name}" + (f" ({raw_title})" if raw_title else ""),
+            transaction_time=now,
+        )
+        db.add(tx)
+        db.commit()
+        db.refresh(tx)
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "ALLOCATE_TO_GOAL",
+            "record_id": tx.id,
+            "source_jar_id": living.id,
+            "dest_jar_id": dest_jar.id,
+            "amount": amt,
+            "summary": f"Đã trích {int(amt):,}đ từ Số Tiền Hiện Có sang {dest_jar.name} (Ví còn {int(living.current_balance):,}đ)",
+        }
+
+    if act_type == "LOG_STUDY_SESSION":
+        hrs = float(action.get("hours") or action.get("amount") or 0)
+        if hrs <= 0 or hrs > 24:
+            return None
+        hrs = round(hrs, 2)
+        mins = max(1, int(round(hrs * 60)))
+        s_date = _parse_safe_iso_date(action.get("date"), today)
+        goals = db.query(StudyGoal).filter(StudyGoal.user_id == uid, StudyGoal.is_completed == False).all()
+        matched_g = None
+        if raw_title and goals:
+            nt = _normalize_task_title(raw_title)
+            for g in goals:
+                ng = _normalize_task_title(g.title)
+                if ng and nt and (nt in ng or ng in nt):
+                    matched_g = g
+                    break
+        if not matched_g and goals:
+            matched_g = goals[0]
+
+        sess = StudySessionLog(
+            user_id=uid,
+            goal_id=matched_g.id if matched_g else None,
+            duration_minutes=mins,
+            duration_hours=hrs,
+            session_date=s_date,
+            topic_note=raw_title or "Ghi nhận giờ học qua Telegram AI",
+            source="manual",
+        )
+        db.add(sess)
+        if matched_g:
+            from app.routers.focus.common import _propagate_goal_hours
+            matched_g.current_hours = round(float(matched_g.current_hours or 0) + hrs, 2)
+            _propagate_goal_hours(db, matched_g.parent_id, hrs, datetime.datetime.utcnow())
+        if uid:
+            from app.services.streak import update_user_streak
+            update_user_streak(db, uid)
+        db.commit()
+        db.refresh(sess)
+        invalidate_user_cache(user)
+        g_name = matched_g.title if matched_g else "Tự học"
+        g_prog = f" ({round(float(matched_g.current_hours or 0), 1)}h/{round(float(matched_g.target_hours or 0), 1)}h)" if matched_g else ""
+        return {
+            "status": "EXECUTED",
+            "type": "LOG_STUDY_SESSION",
+            "record_id": sess.id,
+            "goal_id": matched_g.id if matched_g else None,
+            "hours": hrs,
+            "summary": f"Đã cộng +{hrs} giờ học vào '{g_name}'{g_prog} trên Web",
+        }
+
+    if act_type == "MARK_CLASS_ATTENDANCE":
+        c_date = _parse_safe_iso_date(action.get("date"), today)
+        schedules = db.query(SchoolClassSchedule).filter(
+            SchoolClassSchedule.user_id == uid,
+            SchoolClassSchedule.is_active == True,
+        ).all()
+        if not schedules:
+            return None
+        matched_sc = None
+        nt = _normalize_task_title(raw_title) if raw_title else ""
+        day_scs = [sc for sc in schedules if is_class_scheduled_on_date(sc, c_date)]
+        pool = day_scs or schedules
+        for sc in pool:
+            nc = _normalize_task_title(sc.course_name)
+            if nt and nc and (nt in nc or nc in nt):
+                matched_sc = sc
+                break
+        if not matched_sc and len(day_scs) == 1:
+            matched_sc = day_scs[0]
+        if not matched_sc:
+            return None
+
+        att_status = (action.get("attendance_status") or "attended").strip().lower()
+        if att_status not in ("attended", "cancelled", "absent"):
+            att_status = "attended"
+        att = db.query(SchoolClassAttendance).filter(
+            SchoolClassAttendance.user_id == uid,
+            SchoolClassAttendance.schedule_id == matched_sc.id,
+            SchoolClassAttendance.class_date == c_date,
+        ).first()
+        prev_status = att.status if att else None
+        if not att:
+            att = SchoolClassAttendance(
+                user_id=uid,
+                schedule_id=matched_sc.id,
+                class_date=c_date,
+                status=att_status,
+                checked_in_at=now if att_status == "attended" else None,
+            )
+            db.add(att)
+        else:
+            att.status = att_status
+            att.checked_in_at = now if att_status == "attended" else None
+        db.commit()
+        db.refresh(att)
+        invalidate_user_cache(user)
+        label_vn = "Đã điểm danh đi học" if att_status == "attended" else "Đã báo nghỉ học"
+        return {
+            "status": "EXECUTED",
+            "type": "MARK_CLASS_ATTENDANCE",
+            "record_id": att.id,
+            "prev_status": prev_status,
+            "summary": f"{label_vn} môn '{matched_sc.course_name}' ({c_date.strftime('%d/%m')}) trên Thời khóa biểu Web",
+        }
+
     return None
 
 
@@ -1061,6 +1481,83 @@ def undo_executed_ai_actions(
             if sp:
                 undone_summaries.append(f"Đã xóa lại ca chạy '{sp.title}' ({sp.shift_date.strftime('%d/%m')})")
                 db.delete(sp)
+        elif act_type == "DELETE_TASK":
+            snap = item.get("snapshot") or {}
+            if snap.get("title"):
+                restored = DailyMatrixTask(
+                    user_id=uid,
+                    title=snap["title"],
+                    description=snap.get("description"),
+                    date=_parse_safe_iso_date(snap.get("date"), vn_today()),
+                    quadrant=int(snap.get("quadrant") or 1),
+                    is_completed=bool(snap.get("is_completed", False)),
+                    order_index=0,
+                )
+                db.add(restored)
+                undone_summaries.append(f"Đã khôi phục lại việc '{restored.title}'")
+        elif act_type == "COMPLETE_GIG_SHIFT":
+            sp = db.query(GigShiftPlan).filter(GigShiftPlan.id == rec_id, GigShiftPlan.user_id == uid).first()
+            amt = float(item.get("amount") or 0)
+            if item.get("sub_goal_id"):
+                sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == item["sub_goal_id"]).first()
+                if sg:
+                    sg.saved_amount = float(item.get("prev_sub_saved", 0))
+                    sg.is_completed = bool(item.get("prev_sub_done", False))
+            elif item.get("jar_id"):
+                jar = db.query(FinancialJar).filter(FinancialJar.id == item["jar_id"]).first()
+                if jar:
+                    jar.current_balance = round(float(jar.current_balance or 0) - amt, 0)
+            if item.get("tx_id"):
+                tx = db.query(JarTransaction).filter(JarTransaction.id == item["tx_id"]).first()
+                if tx:
+                    db.delete(tx)
+            if sp:
+                if item.get("created_new_shift"):
+                    undone_summaries.append(f"Đã hoàn tác chốt ca chạy +{int(amt):,}đ ({sp.title})")
+                    db.delete(sp)
+                else:
+                    sp.status = "planned"
+                    sp.earned_amount = 0.0
+                    sp.completed_at = None
+                    undone_summaries.append(f"Đã mở lại ca chạy '{sp.title}' về trạng thái chưa chốt")
+        elif act_type == "ALLOCATE_TO_GOAL":
+            amt = float(item.get("amount") or 0)
+            src_jar = db.query(FinancialJar).filter(FinancialJar.id == item.get("source_jar_id")).first()
+            if src_jar:
+                src_jar.current_balance = round(float(src_jar.current_balance or 0) + amt, 0)
+            if item.get("sub_goal_id"):
+                sg = db.query(FinancialSubGoal).filter(FinancialSubGoal.id == item["sub_goal_id"]).first()
+                if sg:
+                    sg.saved_amount = float(item.get("prev_sub_saved", 0))
+                    sg.is_completed = bool(item.get("prev_sub_done", False))
+            elif item.get("dest_jar_id"):
+                dj = db.query(FinancialJar).filter(FinancialJar.id == item["dest_jar_id"]).first()
+                if dj:
+                    dj.current_balance = round(float(dj.current_balance or 0) - amt, 0)
+            tx = db.query(JarTransaction).filter(JarTransaction.id == rec_id).first()
+            if tx:
+                db.delete(tx)
+            undone_summaries.append(f"Đã hoàn trả {int(amt):,}đ về lại Số Tiền Hiện Có")
+        elif act_type == "LOG_STUDY_SESSION":
+            sess = db.query(StudySessionLog).filter(StudySessionLog.id == rec_id, StudySessionLog.user_id == uid).first()
+            hrs = float(item.get("hours") or 0)
+            if item.get("goal_id") and hrs > 0:
+                g = db.query(StudyGoal).filter(StudyGoal.id == item["goal_id"]).first()
+                if g:
+                    from app.routers.focus.common import _propagate_goal_hours
+                    g.current_hours = max(0.0, round(float(g.current_hours or 0) - hrs, 2))
+                    _propagate_goal_hours(db, g.parent_id, -hrs, datetime.datetime.utcnow())
+            if sess:
+                db.delete(sess)
+                undone_summaries.append(f"Đã hoàn tác phiên học {hrs} giờ")
+        elif act_type == "MARK_CLASS_ATTENDANCE":
+            att = db.query(SchoolClassAttendance).filter(SchoolClassAttendance.id == rec_id, SchoolClassAttendance.user_id == uid).first()
+            if att:
+                if item.get("prev_status") is None:
+                    db.delete(att)
+                else:
+                    att.status = item["prev_status"]
+                undone_summaries.append("Đã hoàn tác điểm danh buổi học")
 
     if undone_summaries:
         db.commit()
@@ -1103,6 +1600,17 @@ def build_suggestion_button_label(actions: List[Dict[str, Any]]) -> str:
         return "✅ Đánh dấu xong"
     if act_type == "ADD_GIG_SHIFT":
         return "✅ Lên lịch ca chạy"
+    if act_type == "COMPLETE_GIG_SHIFT":
+        return f"✅ Chốt ca chạy +{int(amt):,}đ" if amt > 0 else "✅ Chốt ca chạy"
+    if act_type == "ALLOCATE_TO_GOAL":
+        return f"✅ Trích góp {int(amt):,}đ" if amt > 0 else "✅ Góp vào mục tiêu"
+    if act_type == "DELETE_TASK":
+        return "✅ Xóa việc này"
+    if act_type == "LOG_STUDY_SESSION":
+        hrs = action.get("hours") or action.get("amount") or 0
+        return f"✅ Ghi +{hrs}h học"
+    if act_type == "MARK_CLASS_ATTENDANCE":
+        return "✅ Điểm danh lên Web"
     return "✅ Thực hiện giúp tui"
 
 
@@ -1167,6 +1675,37 @@ def handle_natural_telegram_conversation(
         reply_raw = f"Tui nghe rõ rồi nha {friendly_name}! Cứ kể tiếp hoặc bảo tui hỗ trợ nhé."
 
     raw_actions = ai_result.get("actions") or []
+
+    # Chốt chặn chống AI nói 'đã ghi/cập nhật rồi' nhưng quên sinh mảng actions:
+    # tự động cứu hộ bằng bộ trích xuất dự phòng từ tin nhắn hiện tại hoặc tin nhắn ngay trước đó!
+    if not raw_actions:
+        low_reply = reply_raw.lower()
+        claimed_write = any(
+            phrase in low_reply
+            for phrase in (
+                "đã ghi",
+                "đã cập nhật",
+                "đã thêm",
+                "đã chốt",
+                "đã cộng",
+                "đã trừ",
+                "đã đồng bộ",
+                "vào hệ thống rồi",
+            )
+        )
+        if claimed_write:
+            combined_probe = user_text
+            if not _extract_all_money_clauses(user_text) and history:
+                last_user_msgs = [h["content"] for h in history if h.get("role") == "user"]
+                if last_user_msgs:
+                    combined_probe = f"{last_user_msgs[-1]} . {user_text}"
+            rescued = build_fallback_agent_response(friendly_name, combined_probe, live_context)
+            rescued_actions = rescued.get("actions") or []
+            if rescued_actions:
+                for ra in rescued_actions:
+                    ra["mode"] = "EXECUTE"
+                raw_actions = rescued_actions
+
     executed_records: List[Dict[str, Any]] = []
     suggested_actions: List[Dict[str, Any]] = []
 
