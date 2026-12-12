@@ -37,6 +37,13 @@ def auth_headers():
         )
         db.add(notif)
         db.commit()
+    else:
+        if not notif.telegram_bot_token:
+            notif.telegram_bot_token = "fake_bot_token_12345"
+        if not notif.telegram_chat_id:
+            notif.telegram_chat_id = "999888777"
+        notif.telegram_enabled = True
+        db.commit()
 
     token = create_access_token(user.id, user.username)
     db.close()

@@ -340,3 +340,121 @@ def test_direct_execute_task_memory_clear_and_stranger_block(tg_ai_user, monkeyp
         assert remaining == 0
     finally:
         db.close()
+
+
+def test_quick_buttons_real_jars_subgoals_real_schedule_and_admin_conflict_guard(tg_ai_user, monkeypatch):
+    """
+    Xác minh sửa triệt để 3 phản hồi thực tế của người dùng:
+    1. Dù có bản ghi admin cũ trùng chat_id, Bot vẫn luôn lấy đúng tài khoản cá nhân thực tế.
+    2. Bấm nút '🏺 Hũ tài chính' hiển thị đầy đủ các hũ + mục tiêu con & tiến độ gộp thật, không bao giờ trống.
+    3. Bấm nút '📅 Lịch hôm nay', '🗓️ Lịch cả tuần', '✅ Việc cần làm' chỉ hiển thị dữ liệu thật (không còn dòng tự bịa 19:30-22:30),
+       kèm bàn phím nút bấm cố định MAIN_REPLY_KEYBOARD và nút tick xong việc 1 chạm.
+    """
+    from app.routers.focus import telegram_chat as tg_router
+
+    sent_messages = []
+    edited_messages = []
+    monkeypatch.setattr(tg_router, "answer_telegram_callback", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(
+        tg_router,
+        "send_telegram_interactive_msg",
+        lambda tok, cid, txt, reply_markup=None, parse_mode="HTML": (
+            sent_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+    monkeypatch.setattr(
+        tg_router,
+        "edit_telegram_msg",
+        lambda tok, cid, mid, txt, reply_markup=None: (
+            edited_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+
+    headers = tg_ai_user["headers"]
+    chat_id = int(tg_ai_user["chat_id"])
+    today = vn_today()
+
+    # Giả lập có thêm 1 tài khoản admin trùng chat_id (như lỗi dữ liệu cũ trên production)
+    db = SessionLocal()
+    dup_ns_id = None
+    try:
+        admin_u = db.query(User).filter(User.username == "admin").first()
+        if admin_u:
+            dup_ns = NotificationSetting(
+                user_id=admin_u.id,
+                telegram_enabled=True,
+                telegram_bot_token="111222333:FAKE_AI_BOT_TOKEN",
+                telegram_chat_id=str(chat_id),
+            )
+            db.add(dup_ns)
+            db.commit()
+            db.refresh(dup_ns)
+            dup_ns_id = dup_ns.id
+    finally:
+        db.close()
+
+    try:
+        # Tạo hũ Tết + mục tiêu con "Mua máy chiếu" 3.5tr đã hoàn thành + 1 công việc hôm nay
+        jars = client.get("/api/finance/jars", headers=headers).json()
+        tet_jar = next(j for j in jars if j["jar_type"] == "TET")
+        client.post(
+            f"/api/finance/jars/{tet_jar['id']}/sub-goals",
+            headers=headers,
+            json={"title": "Mua máy chiếu", "target_amount": 3500000, "is_completed": True, "icon": "📽️"},
+        )
+        task_res = client.post(
+            "/api/focus/matrix",
+            headers=headers,
+            json={"title": "Làm bài tập Python chương 4", "quadrant": 1, "date": today.isoformat()},
+        )
+        task_id = task_res.json()["id"]
+
+        # 1. Bấm nút bàn phím '🏺 Hũ tài chính'
+        client.post(
+            "/api/notifications/telegram-webhook",
+            json={"update_id": 910001, "message": {"message_id": 10, "chat": {"id": chat_id}, "text": "🏺 Hũ tài chính"}},
+        )
+        hu_msg = sent_messages[-1]
+        assert "Hũ Tiêu Tết" in hu_msg["text"]
+        assert "Mua máy chiếu" in hu_msg["text"]
+        assert "3,500,000đ" in hu_msg["text"]
+        assert "Ca chạy cố định: 10h - 14h" not in hu_msg["text"]
+        assert "keyboard" in hu_msg["markup"]
+
+        # 2. Bấm nút bàn phím '📅 Lịch hôm nay' -> có task thật, KHÔNG có dòng tự bịa '19:30 - 22:30'
+        client.post(
+            "/api/notifications/telegram-webhook",
+            json={"update_id": 910002, "message": {"message_id": 11, "chat": {"id": chat_id}, "text": "📅 Lịch hôm nay"}},
+        )
+        lich_msg = sent_messages[-1]
+        assert "Làm bài tập Python chương 4" in lich_msg["text"]
+        assert "19:30 - 22:30" not in lich_msg["text"]
+
+        # 3. Bấm nút bàn phím '✅ Việc cần làm' rồi bấm nút inline 'quickdone_<task_id>'
+        client.post(
+            "/api/notifications/telegram-webhook",
+            json={"update_id": 910003, "message": {"message_id": 12, "chat": {"id": chat_id}, "text": "✅ Việc cần làm"}},
+        )
+        viec_msg = sent_messages[-1]
+        qd_cb = viec_msg["markup"]["inline_keyboard"][0][0]["callback_data"]
+        assert qd_cb == f"quickdone_{task_id}"
+
+        client.post(
+            "/api/notifications/telegram-webhook",
+            json={
+                "update_id": 910004,
+                "callback_query": {
+                    "id": "cq_qd_1",
+                    "data": qd_cb,
+                    "message": {"message_id": 13, "chat": {"id": chat_id}},
+                },
+            },
+        )
+        assert "✅ <b>[Ô 1]</b> Làm bài tập Python chương 4" in edited_messages[-1]["text"]
+    finally:
+        if dup_ns_id:
+            db = SessionLocal()
+            db.query(NotificationSetting).filter(NotificationSetting.id == dup_ns_id).delete()
+            db.commit()
+            db.close()
+

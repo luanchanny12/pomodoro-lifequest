@@ -230,6 +230,12 @@ def build_user_live_context(db: Session, user: Optional[User]) -> str:
         "\n[LỊCH HỌC NGÀY MAI]:\n"
         + ("\n".join(tomorrow_cls) if tomorrow_cls else "- Ngày mai không có lịch học trên trường.")
     )
+    if schedules:
+        week_lines = [
+            f"- {DAY_NAMES_VN.get(sc.day_of_week, f'Thứ {sc.day_of_week}')}: {sc.start_time}-{sc.end_time} | {sc.course_name} | Phòng {sc.room or 'Chưa rõ'}"
+            for sc in sorted(schedules, key=lambda x: (x.day_of_week, x.start_time))
+        ]
+        sections.append("\n[THỜI KHÓA BIỂU PHENIKAA CẢ TUẦN]:\n" + "\n".join(week_lines))
 
     # 2. Công việc Ma trận 4 Ô hôm nay & Deadline sắp tới
     today_tasks = (
@@ -390,7 +396,8 @@ def call_gemini_telegram_agent(
         f"=== QUY TẮC XƯNG HÔ & TÍNH CÁCH (BẮT BUỘC) ===\n"
         f"1. Luôn xưng là 'tui' và gọi người dùng là '{friendly_name}' (VD: 'Nghe vất vả thế {friendly_name}', 'Để tui xem lịch cho {friendly_name} nha'). Tuyệt đối KHÔNG xưng 'tôi - bạn' cứng nhắc.\n"
         f"2. Trò chuyện tự nhiên, ấm áp, gần gũi như bạn thân: biết lắng nghe tâm sự, động viên tinh thần, tư vấn lịch học - lịch chạy xe hợp lý, và giải đáp kiến thức/bài tập/code cực dễ hiểu khi {friendly_name} hỏi.\n"
-        f"3. Ngắn gọn, súc tích (2-6 câu) dễ đọc trên điện thoại khi tâm sự hoặc báo cáo nhanh; khi {friendly_name} nhờ giảng bài, viết code hoặc lập kế hoạch thì trình bày rõ ràng, đầy đủ.\n\n"
+        f"3. Ngắn gọn, súc tích (2-6 câu) dễ đọc trên điện thoại khi tâm sự hoặc báo cáo nhanh; khi {friendly_name} nhờ giảng bài, viết code hoặc lập kế hoạch thì trình bày rõ ràng, đầy đủ.\n"
+        f"4. TUYỆT ĐỐI CẤM TỰ BỊA đặt ra môn học, phòng học, khung giờ học (như 19:30-22:30), ca chạy hay số dư tiền không có trong mục DỮ LIỆU THỜI GIAN THỰC bên dưới! Hôm nào dữ liệu ghi không có lịch học hoặc chưa có ca chạy thì phải trả lời đúng sự thật là hôm đó trống lịch.\n\n"
         f"=== QUY TẮC PHÁT HIỆN HÀNH ĐỘNG (EXECUTE vs SUGGEST) ===\n"
         f"- Hầu hết các tin nhắn hỏi đáp, hỏi lịch học, hỏi số dư hũ, hỏi bài tập, tâm sự thông thường: để `actions` là mảng rỗng `[]`.\n"
         f"- Chế độ `SUGGEST` (Tâm sự & Hỏi xác nhận khéo léo): Khi {friendly_name} đang kể chuyện/tâm sự mà nhắc thoáng qua việc vừa tiêu tiền, kiếm được tiền, hoặc định làm gì đó (VD: 'nay đi học mệt quá ghé ăn bát phở 45k', 'chiều nay chắc phải ngồi cày nốt bài python'). "

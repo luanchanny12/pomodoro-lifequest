@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.error
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response, HTTPException, status, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 
 from app.database import get_db, SessionLocal
@@ -21,6 +21,8 @@ from app.models import (
     SchoolClassSchedule,
     SchoolClassAttendance,
     TelegramChatMessage,
+    DailyMatrixTask,
+    StudyGoal,
 )
 from app.schemas import TelegramWebhookStatusResponse
 from app.models_auth import User
@@ -33,6 +35,67 @@ router = APIRouter()
 DEFAULT_CLOUD_BACKEND_URL = "https://pomodoro-lifequest.onrender.com"
 _local_poll_offsets: Dict[str, int] = {}
 _webhook_active_cache: Dict[str, tuple] = {}  # token -> (checked_ts, has_webhook_bool)
+
+# Bàn phím nút bấm cố định ngay dưới khung chat Telegram — người dùng chỉ cần chạm 1 phát không phải gõ lệnh
+MAIN_REPLY_KEYBOARD: Dict[str, Any] = {
+    "keyboard": [
+        [{"text": "📅 Lịch hôm nay"}, {"text": "🗓️ Lịch cả tuần"}],
+        [{"text": "✅ Việc cần làm"}, {"text": "🏺 Hũ tài chính"}],
+        [{"text": "🛵 Ca chạy mục tiêu"}, {"text": "💸 Thu chi hôm nay"}],
+        [{"text": "🧹 Xóa nhớ chat AI"}, {"text": "📋 Menu trợ giúp"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+    "input_field_placeholder": "Nhắn tâm sự với AI hoặc bấm nút lệnh bên dưới...",
+}
+
+BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
+    {"command": "lich", "description": "📅 Xem lịch học Phenikaa, ca chạy & việc hôm nay"},
+    {"command": "tuan", "description": "🗓️ Xem thời khóa biểu Phenikaa & ca chạy cả tuần"},
+    {"command": "viec", "description": "✅ Xem & tick nhanh công việc cần làm hôm nay"},
+    {"command": "hu", "description": "🏺 Xem số dư các Hũ tài chính & Mục tiêu con"},
+    {"command": "cachay", "description": "🛵 Xem lịch các ca chạy mục tiêu sắp tới"},
+    {"command": "thuchi", "description": "💸 Xem tổng kết thu - chi trong ngày hôm nay"},
+    {"command": "clear", "description": "🧹 Xóa lịch sử trò chuyện cũ để đổi chủ đề AI"},
+    {"command": "help", "description": "📋 Mở bảng nút bấm & hướng dẫn nhanh"},
+]
+
+
+def _resolve_setting_for_chat_id(db: Session, chat_id: str) -> Optional[NotificationSetting]:
+    """
+    Tìm đúng NotificationSetting của tài khoản cá nhân thực tế ứng với chat_id.
+    Nếu từng có bản ghi admin cũ trùng chat_id, luôn ưu tiên tài khoản cá nhân đang bật và mới cập nhật nhất.
+    """
+    rows = (
+        db.query(NotificationSetting)
+        .filter(NotificationSetting.telegram_chat_id == chat_id)
+        .order_by(NotificationSetting.telegram_enabled.desc(), NotificationSetting.updated_at.desc(), NotificationSetting.id.desc())
+        .all()
+    )
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return rows[0]
+
+    for s in rows:
+        if not s.user_id:
+            continue
+        u = db.query(User).filter(User.id == s.user_id).first()
+        if u and (u.username or "").lower() != "admin":
+            return s
+    return rows[0]
+
+
+def register_telegram_bot_commands(token: str) -> dict:
+    """Đăng ký danh sách lệnh vào nút [☰ Menu] góc trái khung chat Telegram."""
+    url = f"https://api.telegram.org/bot{token.strip()}/setMyCommands"
+    payload = json.dumps({"commands": BOT_SLASH_COMMANDS}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 def send_telegram_interactive_msg(
@@ -271,7 +334,7 @@ def _run_ai_conversation_worker(
         chunks: List[str] = result.get("html_chunks") or []
         markup = result.get("reply_markup")
         for idx, chunk in enumerate(chunks):
-            attach_markup = markup if idx == len(chunks) - 1 else None
+            attach_markup = (markup or MAIN_REPLY_KEYBOARD) if idx == len(chunks) - 1 else None
             send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=attach_markup)
     finally:
         worker_db.close()
@@ -310,14 +373,45 @@ def process_telegram_update_payload(
         chat_id = str(msg.get("chat", {}).get("id", ""))
         message_id = msg.get("message_id")
 
-        # Tìm user tương ứng với chat_id
-        setting = db.query(NotificationSetting).filter(
-            NotificationSetting.telegram_chat_id == chat_id
-        ).first()
+        # Tìm user tương ứng với chat_id (ưu tiên tài khoản cá nhân thực tế, tránh lấy nhầm admin trống)
+        setting = _resolve_setting_for_chat_id(db, chat_id)
         token = setting.telegram_bot_token if setting else None
         user_id = setting.user_id if setting else None
 
         if not token:
+            return {"ok": True}
+
+        # Nút bấm nhanh từ Menu Inline: cmd_lich, cmd_tuan, cmd_viec, cmd_hu, cmd_cachay, cmd_thuchi
+        if data.startswith("cmd_"):
+            cmd_key = data[4:]
+            answer_telegram_callback(token, cq_id)
+            _dispatch_quick_view_command(db, token, chat_id, user_id, cmd_key)
+            return {"ok": True}
+
+        # Nút tick nhanh hoàn thành công việc hôm nay: quickdone_<task_id>
+        qd_match = re.match(r"^quickdone_(\d+)$", data)
+        if qd_match:
+            from app.routers.focus.matrix import _sync_task_completion_clones
+            from app.cache import invalidate_user_cache
+
+            tid = int(qd_match.group(1))
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            t = db.query(DailyMatrixTask).filter(
+                DailyMatrixTask.id == tid,
+                DailyMatrixTask.user_id == user_id if user_id else DailyMatrixTask.user_id.is_(None),
+            ).first()
+            if not t:
+                answer_telegram_callback(token, cq_id, "Không tìm thấy công việc này!")
+                return {"ok": True}
+            if not t.is_completed:
+                t.is_completed = True
+                t.completed_at = datetime.datetime.utcnow()
+                t.updated_at = datetime.datetime.utcnow()
+                _sync_task_completion_clones(db, t, user_obj)
+                db.commit()
+                invalidate_user_cache(user_obj)
+            answer_telegram_callback(token, cq_id, f"Đã xong: {t.title[:28]}!")
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "viec", edit_message_id=message_id)
             return {"ok": True}
 
         # Nút Xác nhận / Bỏ qua / Hoàn tác hành động của Trợ lý AI: ai_confirm_<id>, ai_skip_<id>, ai_undo_<id>
@@ -629,15 +723,13 @@ def process_telegram_update_payload(
 
         return {"ok": True}
 
-    # 2. XỬ LÝ KHI NGƯỜI DÙNG NHẮN TIN VĂN BẢN (TEXT COMMANDS)
+    # 2. XỬ LÝ KHI NGƯỜI DÙNG NHẮN TIN VĂN BẢN HOẶC BẤM NÚT BÀN PHÍM DƯỚI
     if "message" in body:
         msg = body["message"]
         chat_id = str(msg.get("chat", {}).get("id", ""))
         text = msg.get("text", "").strip()
 
-        setting = db.query(NotificationSetting).filter(
-            NotificationSetting.telegram_chat_id == chat_id
-        ).first()
+        setting = _resolve_setting_for_chat_id(db, chat_id)
         token = setting.telegram_bot_token if setting else None
         user_id = setting.user_id if setting else None
 
@@ -645,135 +737,78 @@ def process_telegram_update_payload(
             return {"ok": True}
 
         text_lower = text.lower()
+        # Chuẩn hóa lệnh nếu có hậu tố @bot_username (VD: /lich@my_bot -> /lich)
+        if text_lower.startswith("/") and "@" in text_lower:
+            text_lower = text_lower.split("@", 1)[0]
 
         user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
         from app.services.telegram_ai_service import resolve_friendly_first_name
         friendly_name = resolve_friendly_first_name(user_obj)
 
-        # Lệnh /start hoặc /help
-        if text_lower in ["/start", "/help", "tro giup", "menu"]:
+        # Lệnh /start, /help hoặc bấm nút "📋 Menu trợ giúp"
+        if text_lower in ["/start", "/help", "tro giup", "menu", "📋 menu trợ giúp"]:
             help_msg = (
-                f"👋 <b>Chào {friendly_name}! Tui là người bạn đồng hành AI của {friendly_name} trên Telegram đây!</b>\n\n"
-                f"💬 <b>Nhắn tin tự nhiên với tui như một con AI:</b>\n"
-                f"• Tâm sự chuyện học hành, hỏi bài tập, nhờ giải thích code/tiếng Anh\n"
-                f"• Hỏi tự do: <i>\"Nay tui có môn gì trên Phenikaa?\"</i>, <i>\"Xếp lịch chạy xe tuần này sao cho hợp lý?\"</i>\n"
-                f"• Kể chuyện hoặc nhờ ghi sổ: <i>\"Nay đi học mệt ghé ăn phở 45k\"</i>, <i>\"Tối nay nhắc tui làm ngữ pháp A1\"</i>\n\n"
-                f"⚡ <b>Lệnh xem nhanh:</b>\n"
-                f"• <code>/hu</code>: Xem số dư các hũ tài chính & mục tiêu\n"
-                f"• <code>/lich</code>: Xem thời khóa biểu trường & ca chạy hôm nay\n"
-                f"• <code>/clear</code>: Xóa lịch sử hội thoại cũ để đổi chủ đề mới"
+                f"👋 <b>Chào {friendly_name}! Tui là người bạn đồng hành AI của {friendly_name} đây!</b>\n\n"
+                f"👇 <b>{friendly_name} chỉ việc chạm vào các nút bấm sẵn bên dưới</b> để xem nhanh dữ liệu thật 100% (không cần gõ tay):\n"
+                f"• <b>📅 Lịch hôm nay</b> / <b>🗓️ Lịch cả tuần</b> (Thời khóa biểu Phenikaa & ca chạy thật)\n"
+                f"• <b>✅ Việc cần làm</b> (Có nút tick hoàn thành ngay trên Telegram)\n"
+                f"• <b>🏺 Hũ tài chính</b> / <b>🛵 Ca chạy mục tiêu</b> / <b>💸 Thu chi hôm nay</b>\n\n"
+                f"💬 <b>Hoặc nhắn tâm sự tự nhiên với tui như bạn thân:</b>\n"
+                f"• <i>\"Đi học về mệt ghé làm bát phở 45k\"</i>\n"
+                f"• <i>\"Tối nay nhắc tui làm ngữ pháp A1 nhé\"</i>\n"
+                f"• <i>\"Giải thích dễ hiểu giúp tui thuật toán K-Means với\"</i>"
             )
-            send_telegram_interactive_msg(token, chat_id, help_msg)
+            send_telegram_interactive_msg(token, chat_id, help_msg, reply_markup=MAIN_REPLY_KEYBOARD)
             return {"ok": True}
 
-        # Lệnh /clear hoặc /reset xóa ngữ cảnh hội thoại AI
-        if text_lower in ["/clear", "/reset", "/new"]:
+        # Lệnh /clear hoặc bấm nút "🧹 Xóa nhớ chat AI"
+        if text_lower in ["/clear", "/reset", "/new", "🧹 xóa nhớ chat ai"]:
             db.query(TelegramChatMessage).filter(TelegramChatMessage.chat_id == chat_id).delete(synchronize_session=False)
             db.commit()
             send_telegram_interactive_msg(
                 token,
                 chat_id,
                 f"🧹 Tui đã dọn sạch bộ nhớ cuộc trò chuyện cũ rồi nha <b>{friendly_name}</b>! Giờ mình bắt đầu chủ đề mới nào 😊",
+                reply_markup=MAIN_REPLY_KEYBOARD,
             )
             return {"ok": True}
 
-        # Lệnh /hu
-        if text_lower in ["/hu", "hũ", "hu", "so du", "sodu"]:
-            jars = db.query(FinancialJar).filter(
-                FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None)
-            ).order_by(FinancialJar.id.asc()).all()
-
-            lines = ["🏺 <b>TÌNH HÌNH CÁC HŨ TÀI CHÍNH CỦA BẠN:</b>\n"]
-            for j in jars:
-                pct = min(100.0, round(j.current_balance / j.target_amount * 100, 1)) if j.target_amount > 0 else 0
-                lines.append(f"{j.icon} <b>{j.name}</b>: <code>{int(j.current_balance):,.0f}đ</code> / {int(j.target_amount):,.0f}đ ({pct}%)")
-
-            # Kế hoạch Tết
-            plan = db.query(TetEarningPlan).filter(
-                TetEarningPlan.user_id == user_id if user_id else TetEarningPlan.user_id.is_(None)
-            ).first()
-            if plan:
-                today = vn_today()
-                tet_date = plan.tet_date or datetime.date(2027, 2, 6)
-                days_left = max(1, (tet_date - today).days)
-                lines.append(f"\n🎯 <b>Còn {days_left} ngày đến Tết Nguyên Đán.</b>")
-                lines.append(f"⏰ <b>Ca chạy cố định:</b> 10h - 14h (15h về nhà học tập)")
-
-            send_telegram_interactive_msg(token, chat_id, "\n".join(lines))
+        # Ánh xạ cả nút bấm bàn phím lẫn lệnh gõ tắt sang dữ liệu thật 100%
+        if text_lower in ["/hu", "hũ", "hu", "so du", "sodu", "🏺 hũ tài chính"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "hu")
             return {"ok": True}
 
-        # Lệnh /lich
-        if text_lower in ["/lich", "lich", "thoi khoa bieu", "tkb"]:
-            today = vn_today()
-            weekday_vn = today.weekday() + 2
-            day_names = {2: "Thứ 2", 3: "Thứ 3", 4: "Thứ 4", 5: "Thứ 5", 6: "Thứ 6", 7: "Thứ 7", 8: "Chủ Nhật"}
-            raw_classes = db.query(SchoolClassSchedule).filter(
-                SchoolClassSchedule.user_id == user_id if user_id else SchoolClassSchedule.user_id.is_(None),
-                SchoolClassSchedule.is_active == True,
-            ).order_by(SchoolClassSchedule.start_time.asc()).all()
-            classes = [c for c in raw_classes if is_class_scheduled_on_date(c, today)]
+        if text_lower in ["/lich", "lich", "thoi khoa bieu", "tkb", "📅 lịch hôm nay"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "lich")
+            return {"ok": True}
 
-            att_rows = db.query(SchoolClassAttendance).filter(
-                SchoolClassAttendance.user_id == user_id if user_id else SchoolClassAttendance.user_id.is_(None),
-                SchoolClassAttendance.class_date == today,
-            ).all()
-            att_map = {a.schedule_id: a for a in att_rows}
+        if text_lower in ["/tuan", "lich tuan", "🗓️ lịch cả tuần"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "tuan")
+            return {"ok": True}
 
-            plan = db.query(TetEarningPlan).filter(
-                TetEarningPlan.user_id == user_id if user_id else TetEarningPlan.user_id.is_(None)
-            ).first()
-            s_name = getattr(plan, "shift_name", "Ca làm việc") if plan else "Ca làm việc"
-            s_start = getattr(plan, "daily_shift_start", "10:00") if plan else "10:00"
-            s_end = getattr(plan, "daily_shift_end", "14:00") if plan else "14:00"
-            s_home = getattr(plan, "home_arrival_time", "15:00") if plan else "15:00"
-            s_skill = getattr(plan, "primary_skill_focus", "Phát triển bản thân") if plan else "Phát triển bản thân"
-            s_enabled = getattr(plan, "shift_enabled", False) if plan else False
+        if text_lower in ["/viec", "viec", "✅ việc cần làm"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "viec")
+            return {"ok": True}
 
-            lines = [f"📅 <b>LỊCH TRÌNH HÔM NAY ({day_names.get(weekday_vn, '')} - {today.strftime('%d/%m')}):</b>\n"]
-            if classes:
-                sc_name = getattr(classes[0], "school_name", None) or "Trường học"
-                lines.append(f"🎓 <b>Lịch học ({sc_name}):</b>")
-                for c in classes:
-                    att = att_map.get(c.id)
-                    badge = "✅" if att and att.status == "attended" else ("🚫 Nghỉ" if att and att.status == "cancelled" else "⏳")
-                    eff_room = (att.override_room if att and att.override_room else c.room) or "N/A"
-                    eff_time = (att.override_time if att and att.override_time else f"{c.start_time} - {c.end_time}")
-                    lines.append(f"  {badge} <b>{eff_time}</b>: {c.course_name} (Phòng: {eff_room})")
-            else:
-                lines.append("🎓 Hôm nay không có lịch học trường.")
+        if text_lower in ["/cachay", "ca chay", "🛵 ca chạy mục tiêu"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "cachay")
+            return {"ok": True}
 
-            today_gig_shifts = db.query(GigShiftPlan).filter(
-                GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
-                GigShiftPlan.shift_date == today,
-                GigShiftPlan.status != "skipped",
-            ).order_by(GigShiftPlan.start_time.asc()).all()
-
-            if today_gig_shifts:
-                lines.append("\n🛵 <b>Ca chạy mục tiêu hôm nay:</b>")
-                for gs in today_gig_shifts:
-                    t_str = f" — Chỉ tiêu {int(gs.target_amount):,.0f}đ" if (gs.target_amount and gs.target_amount > 0) else ""
-                    st_icon = "✅" if gs.status in ("completed", "spent") else "⏳"
-                    lines.append(f"  {st_icon} <b>{gs.start_time} - {gs.end_time}:</b> {gs.icon or '🛵'} {gs.title}{t_str}")
-            elif s_enabled:
-                lines.append(f"\n🛵 <b>{s_start} - {s_end}:</b> {s_name}")
-                lines.append(f"🏠 <b>{s_end} - {s_home}:</b> Về nhà, ăn uống & nghỉ ngơi")
-            lines.append(f"💻 <b>Khung học tập trung:</b> {s_skill}")
-            lines.append("📚 <b>19:30 - 22:30:</b> Ôn tập kiến thức & làm Deadline")
-
-            send_telegram_interactive_msg(token, chat_id, "\n".join(lines))
+        if text_lower in ["/thuchi", "thu chi", "💸 thu chi hôm nay"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "thuchi")
             return {"ok": True}
 
         # Lệnh gõ tắt nhanh chi tiêu ở đầu câu: e.g. "chi 50k an trua", "tieu 40k xang"
         match_chi = re.match(r"^(?:chi|tieu)\s+(\d+)(?:k|000)?(?:\s+(.*))?$", text_lower)
         if match_chi:
+            from app.routers.focus.finance_jars import _get_or_create_default_jars
+
             val_num = int(match_chi.group(1))
             amt = val_num * 1000 if ("k" in text_lower or val_num < 1000) else val_num
             desc = match_chi.group(2) or "Chi tiêu nhanh"
 
-            living_jar = db.query(FinancialJar).filter(
-                FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None),
-                FinancialJar.jar_type == "LIVING",
-            ).first()
+            jars = _get_or_create_default_jars(db, user_id)
+            living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
 
             if living_jar:
                 living_jar.current_balance = round(float(living_jar.current_balance or 0) - amt, 0)
@@ -788,7 +823,8 @@ def process_telegram_update_payload(
                     token, chat_id,
                     f"✅ <b>Đã trừ {amt:,.0f}đ từ {living_jar.name}!</b>\n"
                     f"Nội dung: {desc.capitalize()}\n"
-                    f"Số dư còn lại: <code>{int(living_jar.current_balance):,.0f}đ</code>."
+                    f"Số dư còn lại: <code>{int(living_jar.current_balance):,.0f}đ</code>.",
+                    reply_markup=MAIN_REPLY_KEYBOARD,
                 )
                 return {"ok": True}
 
@@ -818,6 +854,295 @@ def process_telegram_update_payload(
     return {"ok": True}
 
 
+def _dispatch_quick_view_command(
+    db: Session,
+    token: str,
+    chat_id: str,
+    user_id: Optional[int],
+    cmd_key: str,
+    edit_message_id: Optional[int] = None,
+) -> None:
+    """Hiển thị 100% dữ liệu thật từ DB (tuyệt đối không có dòng lịch mẫu tự bịa) khi người dùng bấm nút lệnh."""
+    from app.routers.focus.finance_jars import _get_or_create_default_jars
+
+    today = vn_today()
+    day_names = {2: "Thứ 2", 3: "Thứ 3", 4: "Thứ 4", 5: "Thứ 5", 6: "Thứ 6", 7: "Thứ 7", 8: "Chủ Nhật"}
+    weekday_vn = today.weekday() + 2
+    semester_start = datetime.date(2026, 11, 30)
+
+    def _deliver(msg_html: str, inline_kb: Optional[Dict[str, Any]] = None) -> None:
+        if edit_message_id:
+            edit_telegram_msg(token, chat_id, edit_message_id, msg_html, reply_markup=inline_kb or {"inline_keyboard": []})
+        else:
+            send_telegram_interactive_msg(token, chat_id, msg_html, reply_markup=inline_kb or MAIN_REPLY_KEYBOARD)
+
+    if cmd_key == "hu":
+        _get_or_create_default_jars(db, user_id)
+        jars = (
+            db.query(FinancialJar)
+            .options(joinedload(FinancialJar.sub_goals))
+            .filter(FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None))
+            .order_by(FinancialJar.id.asc())
+            .all()
+        )
+        lines = ["🏺 <b>TÌNH HÌNH CÁC HŨ TÀI CHÍNH & MỤC TIÊU:</b>\n"]
+        for j in jars:
+            sub_goals = sorted(j.sub_goals or [], key=lambda x: (x.order_index or 0, x.id or 0))
+            sub_saved_sum = sum(float(sg.saved_amount or 0) for sg in sub_goals)
+            if j.jar_type == "LIVING":
+                achieved = round(float(j.current_balance or 0), 0)
+            else:
+                achieved = round(max(0.0, float(j.current_balance or 0)) + sub_saved_sum, 0)
+            target = round(float(j.target_amount or 0), 0)
+            pct = min(100.0, round((achieved / target) * 100.0, 1)) if target > 0 else 0.0
+            lines.append(
+                f"{j.icon or '🏺'} <b>{j.name}</b>: <code>{int(achieved):,}đ</code> / {int(target):,}đ (<b>{pct}%</b>)"
+            )
+            if sub_goals:
+                cash_bal = int(round(float(j.current_balance or 0), 0))
+                if cash_bal != 0:
+                    lines.append(f"   • 💰 <i>Tiền mặt chưa chia trong hũ:</i> <code>{cash_bal:,}đ</code>")
+                for sg in sub_goals:
+                    st = "✅" if sg.is_completed else "⏳"
+                    lines.append(
+                        f"   • {st} {sg.icon or '🎯'} {sg.title}: <code>{int(sg.saved_amount or 0):,}đ</code> / {int(sg.target_amount or 0):,}đ"
+                    )
+
+        plan = db.query(TetEarningPlan).filter(
+            TetEarningPlan.user_id == user_id if user_id else TetEarningPlan.user_id.is_(None)
+        ).first()
+        if plan and plan.tet_date:
+            days_left = max(0, (plan.tet_date - today).days)
+            lines.append(f"\n⏳ <i>Còn {days_left} ngày đến hạn kế hoạch ({plan.tet_date.strftime('%d/%m/%Y')}).</i>")
+
+        _deliver("\n".join(lines))
+        return
+
+    if cmd_key == "lich":
+        raw_classes = db.query(SchoolClassSchedule).filter(
+            SchoolClassSchedule.user_id == user_id if user_id else SchoolClassSchedule.user_id.is_(None),
+            SchoolClassSchedule.is_active == True,
+        ).order_by(SchoolClassSchedule.start_time.asc()).all()
+        classes = [
+            c for c in raw_classes
+            if is_class_scheduled_on_date(c, today)
+            and (getattr(c, "start_date", None) is not None or today >= semester_start)
+        ]
+        att_rows = db.query(SchoolClassAttendance).filter(
+            SchoolClassAttendance.user_id == user_id if user_id else SchoolClassAttendance.user_id.is_(None),
+            SchoolClassAttendance.class_date == today,
+        ).all()
+        att_map = {a.schedule_id: a for a in att_rows}
+
+        lines = [f"📅 <b>LỊCH THỰC TẾ HÔM NAY ({day_names.get(weekday_vn, '')} - {today.strftime('%d/%m/%Y')}):</b>\n"]
+        if classes:
+            sc_name = getattr(classes[0], "school_name", None) or "Đại học Phenikaa"
+            lines.append(f"🎓 <b>Lịch học ({sc_name}):</b>")
+            for c in classes:
+                att = att_map.get(c.id)
+                badge = "✅" if att and att.status == "attended" else ("🚫 Nghỉ" if att and att.status == "cancelled" else "⏳")
+                eff_room = (att.override_room if att and att.override_room else c.room) or "Chưa rõ"
+                eff_time = (att.override_time if att and att.override_time else f"{c.start_time} - {c.end_time}")
+                lines.append(f"  {badge} <b>{eff_time}</b>: {c.course_name} (Phòng: <code>{eff_room}</code>)")
+        else:
+            lines.append("🎓 <b>Lịch học trường:</b> Hôm nay không có tiết học nào.")
+            # Tìm buổi học thực tế gần nhất tiếp theo trong 7 ngày tới
+            for offset in range(1, 8):
+                cand_d = today + datetime.timedelta(days=offset)
+                cand_cls = [
+                    c for c in raw_classes
+                    if is_class_scheduled_on_date(c, cand_d)
+                    and (getattr(c, "start_date", None) is not None or cand_d >= semester_start)
+                ]
+                if cand_cls:
+                    c0 = cand_cls[0]
+                    c_dow = day_names.get(cand_d.weekday() + 2, "")
+                    lines.append(
+                        f"   ↳ <i>Buổi học gần nhất tiếp theo:</i> <b>{c_dow} ({cand_d.strftime('%d/%m')})</b> • {c0.start_time}-{c0.end_time} — {c0.course_name} (Phòng {c0.room or 'N/A'})"
+                    )
+                    break
+
+        today_gig_shifts = db.query(GigShiftPlan).filter(
+            GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
+            GigShiftPlan.shift_date == today,
+            GigShiftPlan.status != "skipped",
+        ).order_by(GigShiftPlan.start_time.asc()).all()
+
+        plan = db.query(TetEarningPlan).filter(
+            TetEarningPlan.user_id == user_id if user_id else TetEarningPlan.user_id.is_(None)
+        ).first()
+        s_enabled = bool(getattr(plan, "shift_enabled", False)) if plan else False
+
+        if today_gig_shifts:
+            lines.append("\n🛵 <b>Ca chạy mục tiêu hôm nay:</b>")
+            for gs in today_gig_shifts:
+                t_str = f" — Chỉ tiêu <code>{int(gs.target_amount):,}đ</code>" if (gs.target_amount and gs.target_amount > 0) else ""
+                st_icon = "✅" if gs.status in ("completed", "spent") else "⏳"
+                lines.append(f"  {st_icon} <b>{gs.start_time} - {gs.end_time}:</b> {gs.icon or '🛵'} {gs.title}{t_str}")
+        elif s_enabled and plan:
+            lines.append(
+                f"\n🛵 <b>Ca lặp hằng ngày:</b> {plan.daily_shift_start} - {plan.daily_shift_end} ({plan.shift_name or 'Ca chạy xe'})"
+            )
+        else:
+            lines.append("\n🛵 <b>Ca chạy hôm nay:</b> Chưa lên lịch ca chạy nào.")
+
+        today_tasks = db.query(DailyMatrixTask).filter(
+            DailyMatrixTask.user_id == user_id if user_id else DailyMatrixTask.user_id.is_(None),
+            DailyMatrixTask.date == today,
+        ).order_by(DailyMatrixTask.quadrant.asc(), DailyMatrixTask.id.asc()).all()
+        if today_tasks:
+            lines.append("\n📋 <b>Công việc trong Ma trận hôm nay:</b>")
+            for t in today_tasks[:8]:
+                st = "✅" if t.is_completed else "⏳"
+                lines.append(f"  {st} [Ô {t.quadrant}] {t.title}")
+        else:
+            lines.append("\n📋 <b>Công việc hôm nay:</b> Chưa có việc nào trong Ma trận hôm nay.")
+
+        _deliver("\n".join(lines))
+        return
+
+    if cmd_key == "tuan":
+        monday = today - datetime.timedelta(days=today.weekday())
+        sunday = monday + datetime.timedelta(days=6)
+        raw_classes = db.query(SchoolClassSchedule).filter(
+            SchoolClassSchedule.user_id == user_id if user_id else SchoolClassSchedule.user_id.is_(None),
+            SchoolClassSchedule.is_active == True,
+        ).order_by(SchoolClassSchedule.start_time.asc()).all()
+        week_shifts = db.query(GigShiftPlan).filter(
+            GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
+            GigShiftPlan.shift_date >= monday,
+            GigShiftPlan.shift_date <= sunday,
+            GigShiftPlan.status != "skipped",
+        ).order_by(GigShiftPlan.shift_date.asc(), GigShiftPlan.start_time.asc()).all()
+
+        lines = [f"🗓️ <b>LỊCH HỌC PHENIKAA & CA CHẠY CẢ TUẦN ({monday.strftime('%d/%m')} - {sunday.strftime('%d/%m')}):</b>"]
+        has_any = False
+        for i in range(7):
+            d = monday + datetime.timedelta(days=i)
+            dow = i + 2
+            d_classes = [
+                c for c in raw_classes
+                if is_class_scheduled_on_date(c, d)
+                and (getattr(c, "start_date", None) is not None or d >= semester_start)
+            ]
+            d_shifts = [s for s in week_shifts if s.shift_date == d]
+            if not d_classes and not d_shifts:
+                continue
+            has_any = True
+            today_marker = " 📍<i>(Hôm nay)</i>" if d == today else ""
+            lines.append(f"\n<b>▸ {day_names.get(dow, '')} ({d.strftime('%d/%m')}){today_marker}:</b>")
+            for c in d_classes:
+                lines.append(f"  🎓 <b>{c.start_time}-{c.end_time}:</b> {c.course_name} (<code>{c.room or 'N/A'}</code>)")
+            for s in d_shifts:
+                amt_txt = f" — {int(s.target_amount):,}đ" if (s.target_amount and s.target_amount > 0) else ""
+                st = "✅" if s.status in ("completed", "spent") else "🛵"
+                lines.append(f"  {st} <b>{s.start_time}-{s.end_time}:</b> {s.title}{amt_txt}")
+
+        if not has_any:
+            lines.append("\n✨ Tuần này hiện chưa có tiết học hay ca chạy nào được lên lịch.")
+
+        _deliver("\n".join(lines))
+        return
+
+    if cmd_key == "viec":
+        today_tasks = db.query(DailyMatrixTask).filter(
+            DailyMatrixTask.user_id == user_id if user_id else DailyMatrixTask.user_id.is_(None),
+            DailyMatrixTask.date == today,
+        ).order_by(DailyMatrixTask.quadrant.asc(), DailyMatrixTask.id.asc()).all()
+        deadlines = db.query(StudyGoal).filter(
+            StudyGoal.user_id == user_id if user_id else StudyGoal.user_id.is_(None),
+            StudyGoal.is_completed == False,
+            StudyGoal.target_date.isnot(None),
+        ).order_by(StudyGoal.target_date.asc()).limit(5).all()
+
+        lines = [f"✅ <b>CÔNG VIỆC & DEADLINE HÔM NAY ({today.strftime('%d/%m/%Y')}):</b>\n"]
+        kb_rows: List[List[Dict[str, str]]] = []
+        if today_tasks:
+            for t in today_tasks[:10]:
+                st = "✅" if t.is_completed else "⏳"
+                lines.append(f"{st} <b>[Ô {t.quadrant}]</b> {t.title}")
+                if not t.is_completed and len(kb_rows) < 5:
+                    kb_rows.append([{"text": f"☑️ Đánh dấu xong: {t.title[:28]}", "callback_data": f"quickdone_{t.id}"}])
+        else:
+            lines.append("✨ Hôm nay chưa có công việc nào trong Ma trận 4 Ô.\n<i>(Nhắn tự nhiên kiểu: \"Tối nay nhắc tui ôn chương 2 nhé\" để tui thêm liền cho!)</i>")
+
+        if deadlines:
+            lines.append("\n🚨 <b>Deadline mục tiêu sắp tới:</b>")
+            for g in deadlines:
+                d_left = (g.target_date - today).days
+                tag = f"Còn {d_left} ngày" if d_left >= 0 else f"Quá hạn {abs(d_left)} ngày"
+                lines.append(f"  • 🎯 <b>{g.title}</b> — {g.target_date.strftime('%d/%m')} ({tag})")
+
+        inline_kb = {"inline_keyboard": kb_rows} if kb_rows else None
+        _deliver("\n".join(lines), inline_kb=inline_kb)
+        return
+
+    if cmd_key == "cachay":
+        shifts = db.query(GigShiftPlan).filter(
+            GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
+            GigShiftPlan.shift_date >= today,
+            GigShiftPlan.shift_date <= today + datetime.timedelta(days=14),
+            GigShiftPlan.status != "skipped",
+        ).order_by(GigShiftPlan.shift_date.asc(), GigShiftPlan.start_time.asc()).all()
+
+        lines = ["🛵 <b>LỊCH CA CHẠY MỤC TIÊU (14 NGÀY TỚI):</b>\n"]
+        if shifts:
+            for s in shifts:
+                dow = day_names.get(s.shift_date.weekday() + 2, "")
+                amt_txt = f" — Chỉ tiêu <code>{int(s.target_amount):,}đ</code>" if (s.target_amount and s.target_amount > 0) else " — Chạy tự do"
+                st = "✅ Đã chốt" if s.status in ("completed", "spent") else "⏳ Đã lên lịch"
+                lines.append(
+                    f"• <b>{dow} ({s.shift_date.strftime('%d/%m')}) • {s.start_time}-{s.end_time}:</b>\n"
+                    f"  {s.icon or '🛵'} {s.title}{amt_txt} (<i>{st}</i>)"
+                )
+        else:
+            lines.append(
+                "Hiện chưa có ca chạy nào được lên lịch trong 14 ngày tới.\n\n"
+                "💡 <i>Nhắn cho tui kiểu: \"Chủ nhật này lên ca chạy 10h-14h kiếm 400k đóng quỹ đá bóng\" là tui xếp lịch ngay!</i>"
+            )
+        _deliver("\n".join(lines))
+        return
+
+    if cmd_key == "thuchi":
+        _get_or_create_default_jars(db, user_id)
+        living_jar = db.query(FinancialJar).filter(
+            FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None),
+            FinancialJar.jar_type == "LIVING",
+        ).first()
+        start_dt = datetime.datetime.combine(today, datetime.time.min)
+        end_dt = datetime.datetime.combine(today, datetime.time.max)
+        txs = db.query(JarTransaction).filter(
+            JarTransaction.user_id == user_id if user_id else JarTransaction.user_id.is_(None),
+            JarTransaction.transaction_time >= start_dt,
+            JarTransaction.transaction_time <= end_dt,
+        ).order_by(JarTransaction.transaction_time.desc()).all()
+
+        inc_total = sum(float(tx.amount) for tx in txs if (tx.amount or 0) > 0 and tx.transaction_type != "TRANSFER")
+        exp_total = sum(abs(float(tx.amount)) for tx in txs if (tx.amount or 0) < 0 and tx.transaction_type != "TRANSFER")
+        net_total = inc_total - exp_total
+
+        lines = [
+            f"💸 <b>THU - CHI TRONG HÔM NAY ({today.strftime('%d/%m/%Y')}):</b>\n",
+            f"• 🟢 <b>Thu hôm nay:</b> <code>+{int(inc_total):,}đ</code>",
+            f"• 🔴 <b>Chi hôm nay:</b> <code>-{int(exp_total):,}đ</code>",
+            f"• ⚖️ <b>Chênh lệch ròng:</b> <code>{'+' if net_total >= 0 else ''}{int(net_total):,}đ</code>",
+        ]
+        if living_jar:
+            lines.append(f"• 🍲 <b>Số dư {living_jar.name}:</b> <code>{int(living_jar.current_balance or 0):,}đ</code>")
+
+        if txs:
+            lines.append("\n🧾 <b>Chi tiết giao dịch hôm nay:</b>")
+            for tx in txs[:10]:
+                sign = "+" if (tx.amount or 0) >= 0 else ""
+                t_hm = tx.transaction_time.strftime("%H:%M") if tx.transaction_time else ""
+                lines.append(f"  • [{t_hm}] <code>{sign}{int(tx.amount or 0):,}đ</code> — {tx.description or tx.category}")
+        else:
+            lines.append("\n✨ Hôm nay chưa phát sinh giao dịch thu/chi nào.")
+
+        _deliver("\n".join(lines))
+        return
+
+
 def get_telegram_webhook_info_raw(token: str) -> Dict[str, Any]:
     api_url = f"https://api.telegram.org/bot{token.strip()}/getWebhookInfo"
     req = urllib.request.Request(api_url)
@@ -843,6 +1168,7 @@ def register_telegram_webhook_for_token(token: str, public_url: Optional[str] = 
     with urllib.request.urlopen(req, timeout=10) as response:
         res_data = json.loads(response.read().decode("utf-8"))
         _webhook_active_cache[clean_token] = (time.time(), bool(res_data.get("ok")))
+        register_telegram_bot_commands(clean_token)
         return {
             "status": "success" if res_data.get("ok") else "error",
             "webhook_url": webhook_url,
