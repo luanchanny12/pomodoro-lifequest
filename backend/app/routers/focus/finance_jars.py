@@ -971,6 +971,8 @@ def log_daily_income(
         raise HTTPException(status_code=400, detail="Chưa có hũ tài chính nào để ghi nhận thu nhập!")
 
     now = payload.transaction_time or vn_now()
+    if getattr(now, "tzinfo", None) is not None:
+        now = now.astimezone(datetime.timezone(datetime.timedelta(hours=7))).replace(tzinfo=None)
     target_jar.current_balance = round(float(target_jar.current_balance or 0) + income_amount, 0)
     target_jar.updated_at = now
 
@@ -1068,6 +1070,8 @@ def log_fast_expense(
     target_jar.updated_at = vn_now()
 
     tx_time = payload.transaction_time or vn_now()
+    if getattr(tx_time, "tzinfo", None) is not None:
+        tx_time = tx_time.astimezone(datetime.timezone(datetime.timedelta(hours=7))).replace(tzinfo=None)
     tx = JarTransaction(
         jar_id=target_jar.id,
         user_id=user_id,

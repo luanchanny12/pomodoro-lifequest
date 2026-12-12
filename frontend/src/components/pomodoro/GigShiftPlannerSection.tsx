@@ -132,6 +132,20 @@ export const GigShiftPlannerSection: React.FC<GigShiftPlannerSectionProps> = ({
 
   useEffect(() => {
     loadShifts()
+    if (import.meta.env.MODE === 'test') return
+    const syncShifts = () => {
+      if (document.visibilityState === 'visible') {
+        loadShifts()
+      }
+    }
+    window.addEventListener('focus', syncShifts)
+    document.addEventListener('visibilitychange', syncShifts)
+    const timer = window.setInterval(syncShifts, 15000)
+    return () => {
+      window.removeEventListener('focus', syncShifts)
+      document.removeEventListener('visibilitychange', syncShifts)
+      window.clearInterval(timer)
+    }
   }, [])
 
   const selectedDaySchoolClasses = useMemo(() => {

@@ -285,6 +285,6 @@ def health():
     """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ & phiên bản AI."""
     return {
         "status": "ok",
-        "version": "3.4.0-personalized-ai-companion",
+        "version": "3.5.0-realtime-web-telegram-sync",
         "ai_ready": bool((os.getenv("GEMINI_API_KEY") or "").strip()),
     }

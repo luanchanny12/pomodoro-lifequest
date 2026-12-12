@@ -112,6 +112,23 @@ const EisenhowerMatrixViewComponent: React.FC<EisenhowerMatrixViewProps> = ({
 
   useEffect(() => {
     loadData(selectedDate)
+    if (import.meta.env.MODE === 'test') return
+    const syncMatrix = () => {
+      if (document.visibilityState === 'visible') {
+        focusService
+          .getMatrixTasks(selectedDate)
+          .then((matrixData) => setTasks(matrixData))
+          .catch(() => {})
+      }
+    }
+    window.addEventListener('focus', syncMatrix)
+    document.addEventListener('visibilitychange', syncMatrix)
+    const timer = window.setInterval(syncMatrix, 15000)
+    return () => {
+      window.removeEventListener('focus', syncMatrix)
+      document.removeEventListener('visibilitychange', syncMatrix)
+      window.clearInterval(timer)
+    }
   }, [selectedDate])
 
   // Handle Toggle

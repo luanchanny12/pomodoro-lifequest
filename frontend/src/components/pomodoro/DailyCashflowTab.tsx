@@ -89,7 +89,7 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
 
   useEffect(() => {
     loadCashflow(selectedDate)
-  }, [selectedDate])
+  }, [selectedDate, allTransactions.length, allTransactions[0]?.id, livingJar?.current_balance])
 
   const parsedIncome = parseVietnameseMoney(incomeAmount)
   const parsedExpense = parseVietnameseMoney(expenseAmount)

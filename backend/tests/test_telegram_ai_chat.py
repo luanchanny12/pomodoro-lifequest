@@ -769,3 +769,107 @@ def test_multi_account_isolation_no_phenikaa_leak_and_persona_memory(tg_ai_user,
     assert parsed_thought_safe["reply"] == "Hello Luân nha! Đang thức khuya thế?"
 
 
+def test_set_jar_balance_and_daily_cashflow_web_sync(tg_ai_user, monkeypatch):
+    """
+    Kiểm tra đồng bộ 100% giữa Telegram AI và Web (/api/finance/jars & /api/finance/daily-cashflow):
+    1. Ghi chi tiêu qua Telegram ('nay tôi tiêu 100k uống nước 50k cho hộp cóc' -> Confirm) phải xuất hiện ngay
+       trong today_expense = 150,000đ của /api/finance/daily-cashflow đúng ngày hôm nay theo GMT+7 (kể cả lúc 1h sáng).
+    2. Khi người dùng báo số dư thực tế đang có ('ghi vào đi đó là số tiền hiện có là 770k'), SET_JAR_BALANCE
+       cập nhật ngay Hũ Sinh Hoạt trên Web thành 770,000đ mà không làm sai lệch today_income / today_expense,
+       và bấm Hoàn tác khôi phục lại số dư cũ.
+    """
+    from app.routers.focus import telegram_chat as tg_router
+    from app.services import telegram_ai_service as ai_svc
+
+    sent_messages = []
+    edited_messages = []
+
+    monkeypatch.setattr(tg_router, "send_telegram_chat_action", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(tg_router, "answer_telegram_callback", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(
+        tg_router,
+        "send_telegram_interactive_msg",
+        lambda tok, cid, txt, reply_markup=None, parse_mode="HTML": (
+            sent_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+    monkeypatch.setattr(
+        tg_router,
+        "edit_telegram_msg",
+        lambda tok, cid, mid, txt, reply_markup=None: (
+            edited_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+    monkeypatch.setattr(ai_svc, "call_gemini_telegram_agent", lambda *a, **kw: None)
+
+    headers = tg_ai_user["headers"]
+    chat_id = int(tg_ai_user["chat_id"])
+
+    # 1. Chi 150k qua Telegram -> kiểm tra /api/finance/daily-cashflow hôm nay ghi nhận đủ today_expense = 150,000đ
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 940001,
+            "message": {
+                "message_id": 41,
+                "chat": {"id": chat_id},
+                "text": "nay tôi tiêu 100k uống nước 50k cho hộp cóc",
+            },
+        },
+    )
+    confirm_cb = sent_messages[-1]["markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 940002,
+            "callback_query": {
+                "id": "cq_sync_1",
+                "data": confirm_cb,
+                "message": {"message_id": 42, "chat": {"id": chat_id}},
+            },
+        },
+    )
+
+    cf_after_exp = client.get("/api/finance/daily-cashflow", headers=headers).json()
+    assert cf_after_exp["today_expense"] == 150000
+    assert cf_after_exp["living_jar_balance"] == -150000
+
+    # 2. Nhắn cập nhật số dư thực tế hiện có là 770k -> Web cập nhật ngay living_jar_balance = 770,000đ
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 940003,
+            "message": {
+                "message_id": 43,
+                "chat": {"id": chat_id},
+                "text": "ghi vào đi đó là số tiền hiện có là 770k",
+            },
+        },
+    )
+    cf_after_sync = client.get("/api/finance/daily-cashflow", headers=headers).json()
+    assert cf_after_sync["living_jar_balance"] == 770000
+    assert cf_after_sync["today_expense"] == 150000
+    assert cf_after_sync["today_income"] == 0
+
+    jars_web = client.get("/api/finance/jars", headers=headers).json()
+    living_web = next(j for j in jars_web if j["jar_type"] == "LIVING")
+    assert living_web["current_balance"] == 770000
+
+    # 3. Bấm Hoàn tác SET_JAR_BALANCE -> khôi phục lại -150,000đ
+    undo_sync_cb = sent_messages[-1]["markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 940004,
+            "callback_query": {
+                "id": "cq_sync_undo",
+                "data": undo_sync_cb,
+                "message": {"message_id": 44, "chat": {"id": chat_id}},
+            },
+        },
+    )
+    cf_after_undo = client.get("/api/finance/daily-cashflow", headers=headers).json()
+    assert cf_after_undo["living_jar_balance"] == -150000
+
+
+

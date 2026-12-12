@@ -17,7 +17,11 @@ VN_TZ = datetime.timezone(datetime.timedelta(hours=7))
 
 
 def vn_now() -> datetime.datetime:
-    return datetime.datetime.now(VN_TZ)
+    """
+    Trả về thời gian thực tại Việt Nam (GMT+7) ở dạng naive datetime (wall-clock GMT+7),
+    đảm bảo PostgreSQL TIMESTAMP WITHOUT TIME ZONE không tự đổi ngược về UTC gây lệch ngày (00:00 - 07:00 sáng).
+    """
+    return datetime.datetime.now(VN_TZ).replace(tzinfo=None)
 
 
 def vn_today() -> datetime.date:

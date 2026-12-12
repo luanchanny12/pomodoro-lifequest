@@ -1164,15 +1164,16 @@ def delete_telegram_webhook_for_token(token: str, drop_pending: bool = False) ->
 
 
 def is_remote_ai_backend_ready(base_url: str) -> bool:
-    """Kiểm tra server Cloud đích đã được deploy code AI mới chưa (tránh trỏ Webhook vào bản cũ tháng 11)."""
-    probe_url = f"{base_url.rstrip('/')}/api/notifications/telegram-webhook-status"
+    """Kiểm tra server Cloud đích đã lên bản build AI đồng bộ Web >= 3.5.0 và có sẵn GEMINI_API_KEY chưa."""
+    health_url = f"{base_url.rstrip('/')}/api/health"
     try:
-        req = urllib.request.Request(probe_url)
+        req = urllib.request.Request(health_url)
         with urllib.request.urlopen(req, timeout=6) as resp:
             if resp.status != 200:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
-            return isinstance(data, dict) and "webhook_active" in data
+            ver = str((data or {}).get("version") or "")
+            return ver >= "3.5.0" and bool((data or {}).get("ai_ready"))
     except Exception:
         return False
 

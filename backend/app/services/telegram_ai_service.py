@@ -440,11 +440,13 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
                             "COMPLETE_TASK",
                             "LOG_EXPENSE",
                             "LOG_INCOME",
+                            "SET_JAR_BALANCE",
                             "ADD_GIG_SHIFT",
                         ],
                     },
                     "title": {"type": "string"},
                     "amount": {"type": "number"},
+                    "target_jar": {"type": "string"},
                     "date": {"type": "string"},
                     "start_time": {"type": "string"},
                     "end_time": {"type": "string"},
@@ -487,10 +489,13 @@ def call_gemini_telegram_agent(
         f"- Nếu {friendly_name} tiết lộ một thông tin/thói quen cá nhân mới đáng nhớ lâu dài (VD: 'tui chỉ học vào được tầm khuya', 'tui đang làm thêm ở quán cafe', 'tui là sinh viên NEU'), hãy ghi tóm tắt 1 câu ngắn vào `personal_memory_to_save`.\n\n"
         f"=== 3. BẮT HÀNH ĐỘNG ĐƠN & ĐA TÁC VỤ TRONG 1 CÂU (`SUGGEST` vs `EXECUTE`) ===\n"
         f"- Nếu 1 câu có NHIỀU khoản chi/thu hoặc NHIỀU việc (VD: 'nay tôi tiêu 100k uống nước 50k cho hộp cóc'), hãy tách đầy đủ thành NHIỀU phần tử trong `actions` (100000 'Uống nước' và 50000 'Hộp cóc').\n"
-        f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện/than vãn/chia sẻ tự nhiên ('nay tiêu 100k uống nước 50k hộp cóc', 'chắc phải dời bài python sang mai'): trò chuyện vui vẻ rồi hỏi khéo xem {friendly_name} có muốn tui ghi sổ / xếp lịch giúp luôn không.\n"
-        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} ra lệnh trực tiếp ('ghi luôn cho tui...', 'thêm lịch tối nay...', 'dời bài A sang ngày mai đi', 'xong việc B rồi') HOẶC khi {friendly_name} vừa nhắn 'ừ / ok / chốt đi' đồng ý với gợi ý ở tin nhắn ngay trước.\n"
+        f"- Khi {friendly_name} nói số tiền thực tế ĐANG CÓ / HIỆN CÒN trong người, ví hoặc tài khoản (VD: 'hiện tại trong tài khoản tôi có 660k và tiền mặt 110k', 'số dư hiện có là 770k', 'cập nhật lại hũ sinh hoạt đang có 770k'), hãy dùng `type: 'SET_JAR_BALANCE'` với tổng số tiền thực tế (`amount: 770000`, `title: '660k tài khoản + 110k tiền mặt'`, `target_jar: 'LIVING'` hoặc tên hũ tương ứng).\n"
+        f"- Nếu {friendly_name} chỉ định rõ hũ (VD: 'nạp 500k vào Hũ Tết', 'chi 200k từ Hũ Kỹ Năng'), điền `target_jar` là tên hũ hoặc mã hũ (`'TET'`, `'LIVING'`, `'SKILL'`, `'EMERGENCY'`). Mặc định để `'LIVING'`.\n"
+        f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện/than vãn/chia sẻ tự nhiên ('nay tiêu 100k uống nước 50k hộp cóc', 'hiện tại trong người tui đang có 770k'): hỏi khéo xem {friendly_name} có muốn tui ghi sổ / đồng bộ số dư luôn không.\n"
+        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} ra lệnh trực tiếp ('ghi vào đi...', 'cập nhật luôn cho tui...', 'thêm lịch tối nay...', 'dời bài A sang mai đi') HOẶC khi {friendly_name} vừa nhắn 'ừ / ok / chốt đi / ghi vào đi' xác nhận gợi ý ngay trước.\n"
+        f"- QUY TẮC SỐNG CÒN: TUYỆT ĐỐI CẤM nói trong `reply` rằng 'Tui đã ghi / đã cập nhật vào hệ thống rồi' mà lại để `actions: []`! Đã nói là đã ghi/cập nhật thì BẮT BUỘC phải phát sinh phần tử tương ứng trong `actions` để Web đồng bộ 100%!\n"
         f"- Với câu chat/hỏi bài/tâm sự không cần ghi dữ liệu, để `actions: []`.\n"
-        f"- Quy đổi tiền chuẩn VNĐ nguyên: 45k -> 45000, 100k -> 100000, 1tr5 -> 1500000. Ngày chuẩn `YYYY-MM-DD`.\n\n"
+        f"- Quy đổi tiền chuẩn VNĐ nguyên: 45k -> 45000, 100k -> 100000, 770k -> 770000, 1tr5 -> 1500000. Ngày chuẩn `YYYY-MM-DD`.\n\n"
         f"=== HỒ SƠ THỰC TẾ CỦA RIÊNG TÀI KHOẢN {friendly_name.upper()} ===\n{live_context}"
     )
 
@@ -624,6 +629,28 @@ def build_fallback_agent_response(
             )
         return {"reply": reply, "actions": actions}
 
+    if clauses and any(w in low for w in ("hiện có", "hiện tại", "số dư", "cập nhật số tiền", "đang có", "còn lại")):
+        total_amt = sum(a for a, _ in clauses)
+        direct_cmd = any(w in low for w in ("ghi vào", "cập nhật", "sửa lại", "đặt lại"))
+        mode = "EXECUTE" if direct_cmd else "SUGGEST"
+        desc = " + ".join(f"{int(a):,}đ ({d})" for a, d in clauses) if len(clauses) > 1 else clauses[0][1]
+        return {
+            "reply": (
+                f"Okela {friendly_name}, tui đã đồng bộ lại số dư thực tế của **Hũ Sinh Hoạt** thành **{int(total_amt):,}đ** trên cả Telegram và Web rồi nha!"
+                if mode == "EXECUTE"
+                else f"À hóa ra hiện tại {friendly_name} đang có tổng cộng **{int(total_amt):,}đ**! {friendly_name} có muốn tui cập nhật lại số dư **Hũ Sinh Hoạt** trên Web thành **{int(total_amt):,}đ** luôn không?"
+            ),
+            "actions": [
+                {
+                    "mode": mode,
+                    "type": "SET_JAR_BALANCE",
+                    "title": desc[:120],
+                    "amount": total_amt,
+                    "target_jar": "LIVING",
+                }
+            ],
+        }
+
     if clauses and any(w in low for w in income_clues):
         total_amt = sum(a for a, _ in clauses)
         actions = [
@@ -682,6 +709,31 @@ def _ensure_living_jar(db: Session, user_id: Optional[int]) -> FinancialJar:
         db.add(living)
         db.flush()
     return living
+
+
+def _resolve_target_jar(db: Session, user_id: Optional[int], target_hint: Optional[str]) -> FinancialJar:
+    """Tìm đúng Hũ tài chính theo mã hoặc tên người dùng nhắc tới; mặc định là Hũ Sinh Hoạt."""
+    from app.routers.focus.finance_jars import _get_or_create_default_jars
+
+    jars = _get_or_create_default_jars(db, user_id)
+    hint = (target_hint or "").strip().lower()
+    if hint and jars:
+        for j in jars:
+            if (j.jar_type or "").lower() == hint or hint in (j.name or "").lower():
+                return j
+        if any(k in hint for k in ("tết", "tet")):
+            found = next((j for j in jars if j.jar_type == "TET"), None)
+            if found:
+                return found
+        if any(k in hint for k in ("kỹ năng", "ky nang", "học", "skill")):
+            found = next((j for j in jars if j.jar_type == "SKILL"), None)
+            if found:
+                return found
+        if any(k in hint for k in ("dự phòng", "du phong", "khẩn cấp", "emergency")):
+            found = next((j for j in jars if j.jar_type == "EMERGENCY"), None)
+            if found:
+                return found
+    return _ensure_living_jar(db, user_id)
 
 
 def _parse_safe_iso_date(raw_date: Optional[str], default_date: datetime.date) -> datetime.date:
@@ -825,12 +877,12 @@ def execute_single_ai_action(
         amt = round(abs(float(action.get("amount") or 0)), 0)
         if amt <= 0 or amt > 500_000_000:
             return None
-        living = _ensure_living_jar(db, uid)
-        living.current_balance = round(float(living.current_balance or 0) - amt, 0)
-        living.updated_at = now
+        target_jar = _resolve_target_jar(db, uid, action.get("target_jar"))
+        target_jar.current_balance = round(float(target_jar.current_balance or 0) - amt, 0)
+        target_jar.updated_at = now
         desc = (raw_title or "Chi tiêu ghi qua Trợ lý AI Telegram")[:250]
         tx = JarTransaction(
-            jar_id=living.id,
+            jar_id=target_jar.id,
             user_id=uid,
             amount=-amt,
             transaction_type="EXPENSE",
@@ -841,25 +893,26 @@ def execute_single_ai_action(
         db.add(tx)
         db.commit()
         db.refresh(tx)
+        invalidate_user_cache(user)
         return {
             "status": "EXECUTED",
             "type": "LOG_EXPENSE",
             "record_id": tx.id,
-            "jar_id": living.id,
+            "jar_id": target_jar.id,
             "amount": amt,
-            "summary": f"Đã ghi chi -{int(amt):,}đ ({desc}) vào {living.name}",
+            "summary": f"Đã ghi chi -{int(amt):,}đ ({desc}) từ {target_jar.name} (còn {int(target_jar.current_balance):,}đ)",
         }
 
     if act_type == "LOG_INCOME":
         amt = round(abs(float(action.get("amount") or 0)), 0)
         if amt <= 0 or amt > 500_000_000:
             return None
-        living = _ensure_living_jar(db, uid)
-        living.current_balance = round(float(living.current_balance or 0) + amt, 0)
-        living.updated_at = now
+        target_jar = _resolve_target_jar(db, uid, action.get("target_jar"))
+        target_jar.current_balance = round(float(target_jar.current_balance or 0) + amt, 0)
+        target_jar.updated_at = now
         desc = (raw_title or "Thu nhập ghi qua Trợ lý AI Telegram")[:250]
         tx = JarTransaction(
-            jar_id=living.id,
+            jar_id=target_jar.id,
             user_id=uid,
             amount=amt,
             transaction_type="INCOME",
@@ -870,13 +923,48 @@ def execute_single_ai_action(
         db.add(tx)
         db.commit()
         db.refresh(tx)
+        invalidate_user_cache(user)
         return {
             "status": "EXECUTED",
             "type": "LOG_INCOME",
             "record_id": tx.id,
-            "jar_id": living.id,
+            "jar_id": target_jar.id,
             "amount": amt,
-            "summary": f"Đã ghi thu +{int(amt):,}đ ({desc}) vào {living.name}",
+            "summary": f"Đã ghi thu +{int(amt):,}đ ({desc}) vào {target_jar.name} (số dư {int(target_jar.current_balance):,}đ)",
+        }
+
+    if act_type == "SET_JAR_BALANCE":
+        new_bal = round(float(action.get("amount") or 0), 0)
+        if abs(new_bal) > 5_000_000_000:
+            return None
+        target_jar = _resolve_target_jar(db, uid, action.get("target_jar"))
+        prev_bal = round(float(target_jar.current_balance or 0), 0)
+        delta = round(new_bal - prev_bal, 0)
+        target_jar.current_balance = new_bal
+        target_jar.updated_at = now
+        note_part = f" ({raw_title})" if raw_title else ""
+        desc = f"Đồng bộ số dư thực tế{note_part}: {int(new_bal):,}đ"[:250]
+        tx = JarTransaction(
+            jar_id=target_jar.id,
+            user_id=uid,
+            amount=delta,
+            transaction_type="BALANCE_SYNC",
+            category="dong_bo_so_du",
+            description=desc,
+            transaction_time=now,
+        )
+        db.add(tx)
+        db.commit()
+        db.refresh(tx)
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "SET_JAR_BALANCE",
+            "record_id": tx.id,
+            "jar_id": target_jar.id,
+            "prev_balance": prev_bal,
+            "new_balance": new_bal,
+            "summary": f"Đã cập nhật số dư {target_jar.name} thành {int(new_bal):,}đ",
         }
 
     if act_type == "ADD_GIG_SHIFT":
@@ -959,6 +1047,15 @@ def undo_executed_ai_actions(
                     jar.current_balance = round(float(jar.current_balance or 0) - float(tx.amount or 0), 0)
                 undone_summaries.append(f"Đã hoàn tác giao dịch {int(tx.amount):,}đ ({tx.description})")
                 db.delete(tx)
+        elif act_type == "SET_JAR_BALANCE":
+            jar_id = item.get("jar_id")
+            jar = db.query(FinancialJar).filter(FinancialJar.id == jar_id, FinancialJar.user_id == uid).first()
+            if jar and "prev_balance" in item:
+                jar.current_balance = round(float(item["prev_balance"]), 0)
+                undone_summaries.append(f"Đã khôi phục số dư {jar.name} về {int(jar.current_balance):,}đ")
+            tx = db.query(JarTransaction).filter(JarTransaction.id == rec_id, JarTransaction.user_id == uid).first()
+            if tx:
+                db.delete(tx)
         elif act_type == "ADD_GIG_SHIFT":
             sp = db.query(GigShiftPlan).filter(GigShiftPlan.id == rec_id, GigShiftPlan.user_id == uid).first()
             if sp:
@@ -994,6 +1091,9 @@ def build_suggestion_button_label(actions: List[Dict[str, Any]]) -> str:
         return f"✅ Ghi chi {int(amt):,}đ"
     if act_type == "LOG_INCOME" and amt > 0:
         return f"✅ Ghi thu +{int(amt):,}đ"
+    if act_type == "SET_JAR_BALANCE":
+        signed_amt = round(float(action.get("amount") or 0), 0)
+        return f"✅ Cập nhật số dư {int(signed_amt):,}đ"
     if act_type == "ADD_TASK":
         return f"✅ Lên lịch: {title or 'Việc mới'}"
     if act_type == "RESCHEDULE_TASK":

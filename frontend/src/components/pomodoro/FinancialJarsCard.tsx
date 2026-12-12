@@ -49,6 +49,7 @@ import {
 } from './FinancialSubGoalsModals'
 import { DailyCashflowTab } from './DailyCashflowTab'
 import { GigShiftPlannerSection } from './GigShiftPlannerSection'
+import { getLocalTodayYmd } from '@/utils/deadlineUtils'
 
 interface Props {
   className?: string
@@ -160,6 +161,21 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
 
   useEffect(() => {
     loadData()
+    if (import.meta.env.MODE === 'test') return
+
+    const syncOnActive = () => {
+      if (document.visibilityState === 'visible') {
+        loadData()
+      }
+    }
+    window.addEventListener('focus', syncOnActive)
+    document.addEventListener('visibilitychange', syncOnActive)
+    const timer = window.setInterval(syncOnActive, 12000)
+    return () => {
+      window.removeEventListener('focus', syncOnActive)
+      document.removeEventListener('visibilitychange', syncOnActive)
+      window.clearInterval(timer)
+    }
   }, [])
 
   const handleRefresh = () => {
@@ -372,6 +388,27 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
   const totalTarget = plan?.tet_target_amount || 1
   const overallProgress = Math.min(100, Math.round((totalSaved / totalTarget) * 100))
   const tetAchieved = tetJar?.effective_achieved_amount ?? tetJar?.current_balance ?? 0
+  const todayLocalYmd = getLocalTodayYmd()
+  const livingBalanceNow = livingJar?.current_balance ?? 0
+  const todayRealIncome = transactions
+    .filter(
+      (t) =>
+        (t.transaction_time || t.created_at || '').slice(0, 10) === todayLocalYmd &&
+        t.amount > 0 &&
+        t.transaction_type !== 'TRANSFER' &&
+        t.transaction_type !== 'BALANCE_SYNC'
+    )
+    .reduce((sum, t) => sum + t.amount, 0)
+  const todayRealExpense = transactions
+    .filter(
+      (t) =>
+        (t.transaction_time || t.created_at || '').slice(0, 10) === todayLocalYmd &&
+        t.amount < 0 &&
+        t.transaction_type !== 'TRANSFER' &&
+        t.transaction_type !== 'BALANCE_SYNC' &&
+        t.transaction_type !== 'SUBGOAL_ALLOCATE'
+    )
+    .reduce((sum, t) => sum + Math.abs(t.amount), 0)
 
   return (
     <div
@@ -617,24 +654,62 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
             </p>
           </div>
 
-          {/* Card 3: Bot Telegram 2 Chiều */}
-          <div className="p-4 rounded-xl border border-blue-100 dark:border-blue-950/40 bg-gradient-to-br from-blue-50/50 to-indigo-50/30 dark:from-blue-950/20 dark:to-indigo-950/10 flex flex-col justify-between">
+          {/* Card 3: Ví Sinh Hoạt Hàng Ngày & Thu - Chi Hôm Nay (Đồng bộ trực tiếp với AI Telegram) */}
+          <div className="p-4 rounded-xl border border-emerald-200/80 dark:border-emerald-900/50 bg-gradient-to-br from-emerald-50/50 via-teal-50/30 to-blue-50/30 dark:from-emerald-950/20 dark:to-blue-950/15 flex flex-col justify-between">
             <div>
-              <div className="flex justify-between items-center mb-1">
-                <span className="text-xs font-bold text-blue-800 dark:text-blue-300 flex items-center gap-1.5">
-                  <MessageSquare className="w-4 h-4 text-blue-600" /> Trợ Lý Telegram Tự Động
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                  <Wallet className="w-4 h-4 text-emerald-600" /> {livingJar?.name || 'Hũ Sinh Hoạt Hàng Ngày'}
                 </span>
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+                <div className="flex items-center gap-1.5">
+                  {livingJar && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingJar(livingJar)
+                        setIsJarEditorOpen(true)
+                      }}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 bg-white/80 dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-700 hover:text-blue-600 transition cursor-pointer"
+                      title="Cập nhật số dư Ví Sinh Hoạt hiện có"
+                    >
+                      <Edit3 className="w-3 h-3" /> Sửa số dư
+                    </button>
+                  )}
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" title="Tự động đồng bộ với Telegram AI" />
+                </div>
               </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-2">
-                Khi bạn chuyển khoản trên ngân hàng, bot sẽ lập tức hỏi lý do và trừ Hũ Sinh Hoạt!
-              </p>
+              <div className="flex items-baseline justify-between gap-2 mb-2">
+                <span
+                  className={`text-xl font-extrabold font-mono ${
+                    livingBalanceNow >= 0
+                      ? 'text-slate-900 dark:text-slate-100'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {livingBalanceNow.toLocaleString('vi-VN')}đ
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveFinanceTab('daily')}
+                  className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  Sổ thu chi →
+                </button>
+              </div>
+              <div className="flex items-center justify-between text-[11px] px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/60">
+                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                  Thu nay: +{todayRealIncome.toLocaleString('vi-VN')}đ
+                </span>
+                <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                  Chi nay: -{todayRealExpense.toLocaleString('vi-VN')}đ
+                </span>
+              </div>
             </div>
-            <div className="flex items-center gap-2 pt-2 border-t border-blue-200/40 dark:border-blue-900/40">
+            <div className="flex items-center gap-2 pt-2 mt-2 border-t border-emerald-200/50 dark:border-emerald-900/40">
               <button
                 onClick={handleTestTelegramExpense}
                 disabled={isTestingTelegram}
-                className="flex-1 py-1.5 px-2 text-[11px] font-semibold text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 rounded-lg border border-blue-200 dark:border-blue-800 hover:bg-blue-50 transition-colors flex items-center justify-center gap-1"
+                className="flex-1 py-1 px-2 text-[10px] font-semibold text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 rounded-lg border border-blue-200 dark:border-blue-800 hover:bg-blue-50 transition-colors flex items-center justify-center gap-1 cursor-pointer"
                 title="Giả lập chuyển khoản 50k ăn trưa"
               >
                 <Send className="w-3 h-3" /> Test Hỏi Chi Tiêu
@@ -642,7 +717,7 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
               <button
                 onClick={handleTestTelegramIncome}
                 disabled={isTestingTelegram}
-                className="flex-1 py-1.5 px-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-800 rounded-lg border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-50 transition-colors flex items-center justify-center gap-1"
+                className="flex-1 py-1 px-2 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-800 rounded-lg border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-50 transition-colors flex items-center justify-center gap-1 cursor-pointer"
                 title="Giả lập nhận tiền 260k ca chạy"
               >
                 <Zap className="w-3 h-3" /> Test Nạp Ca Chạy
