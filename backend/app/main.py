@@ -100,7 +100,17 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
 
-    # Khởi chạy background worker gửi thông báo Telegram 24/7 trên Cloud
+    # Khởi chạy background worker gửi thông báo Telegram 24/7 trên Cloud + kết nối 2 chiều
+    def _init_cloud_webhooks_once():
+        from app.database import SessionLocal
+        from app.routers.focus.telegram_chat import ensure_all_cloud_telegram_webhooks
+
+        init_db = SessionLocal()
+        try:
+            ensure_all_cloud_telegram_webhooks(init_db)
+        finally:
+            init_db.close()
+
     def _run_scheduled_telegram_check():
         from app.database import SessionLocal
         from app.routers.notifications import check_and_send_scheduled_reminders
@@ -113,12 +123,32 @@ async def lifespan(app: FastAPI):
         finally:
             worker_db.close()
 
+    def _run_local_telegram_poll_step():
+        from app.database import SessionLocal
+        from app.routers.focus.telegram_chat import poll_telegram_updates_if_no_webhook
+
+        poll_db = SessionLocal()
+        try:
+            poll_telegram_updates_if_no_webhook(poll_db)
+        finally:
+            poll_db.close()
+
     async def cloud_telegram_scheduler_worker():
+        try:
+            await asyncio.to_thread(_init_cloud_webhooks_once)
+        except Exception:
+            pass
+        tick = 0
         while True:
             try:
-                await asyncio.sleep(45)
-                # Chạy trong thread riêng để không block event loop khi gọi Telegram API
-                await asyncio.to_thread(_run_scheduled_telegram_check)
+                await asyncio.sleep(5)
+                tick += 5
+                # Polling nhẹ mỗi 5s khi chạy máy Local (tự tắt hoàn toàn nếu đã có Cloud Webhook)
+                if not os.getenv("RENDER") and not os.getenv("TESTING"):
+                    await asyncio.to_thread(_run_local_telegram_poll_step)
+                if tick >= 45:
+                    tick = 0
+                    await asyncio.to_thread(_run_scheduled_telegram_check)
             except asyncio.CancelledError:
                 break
             except Exception:

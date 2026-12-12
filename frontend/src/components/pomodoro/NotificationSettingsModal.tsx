@@ -32,6 +32,7 @@ import {
 import {
   notificationService,
   BackendNotificationSettings,
+  TelegramWebhookStatus,
 } from '@/services/notificationService'
 
 interface NotificationSettingsModalProps {
@@ -69,7 +70,18 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
   const [isTestingSummary, setIsTestingSummary] = useState<boolean>(false)
   const [isTestingWindows, setIsTestingWindows] = useState<boolean>(false)
   const [isTriggeringCloud, setIsTriggeringCloud] = useState<boolean>(false)
+  const [webhookStatus, setWebhookStatus] = useState<TelegramWebhookStatus | null>(null)
+  const [isActivatingAiChat, setIsActivatingAiChat] = useState<boolean>(false)
   const [copiedText, setCopiedText] = useState<string | null>(null)
+
+  const refreshWebhookStatus = () => {
+    if (typeof notificationService.getTelegramWebhookStatus === 'function') {
+      notificationService
+        .getTelegramWebhookStatus()
+        .then((st) => setWebhookStatus(st))
+        .catch(() => {})
+    }
+  }
 
   useEffect(() => {
     if (isOpen) {
@@ -90,6 +102,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
           if (s.school_daily_reminder_time) setSchoolDailyTime(s.school_daily_reminder_time)
           if (typeof s.telegram_pre_class_enabled === 'boolean') setTelegramPreClassEnabled(s.telegram_pre_class_enabled)
           if (typeof s.pre_class_reminder_minutes === 'number') setPreClassMinutes(s.pre_class_reminder_minutes)
+          refreshWebhookStatus()
         })
         .catch(() => {})
     } else {
@@ -176,6 +189,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
     try {
       await notificationService.updateSettings(buildTelegramSettingsPayload())
       toast.success('Đã lưu cấu hình trợ lý Telegram thành công! 🎉')
+      refreshWebhookStatus()
     } catch (err: any) {
       toast.error(err.response?.data?.detail || err.message || 'Lỗi lưu cấu hình')
     } finally {
@@ -691,6 +705,54 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
                         className="w-4 h-4 accent-amber-400 rounded cursor-pointer"
                       />
                     </div>
+                  </div>
+                </div>
+
+                {/* AI 2-Way Chat Connection Card */}
+                <div className="p-3.5 rounded-2xl bg-gradient-to-r from-emerald-500/15 via-cyan-500/10 to-blue-500/15 border border-emerald-400/35 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-emerald-200 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-300" />
+                        <span>🤖 Trợ Lý AI Chat 2 Chiều Trên Telegram ({webhookStatus?.ai_model || 'gemini-2.5-flash'})</span>
+                      </div>
+                      <p className="text-[11px] text-white/75 mt-0.5">
+                        {webhookStatus?.webhook_active
+                          ? `🟢 Đã kết nối 2 chiều${webhookStatus.bot_username ? ` với @${webhookStatus.bot_username}` : ''}! Mở Telegram tâm sự, hỏi bài, hỏi lịch học hoặc báo thu/chi tự nhiên như chat với bạn thân.`
+                          : '⚠️ Chưa bật Webhook 2 chiều: Bấm nút bên phải để Bot nhận và trả lời tin nhắn tự nhiên của bạn 24/7.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isActivatingAiChat}
+                      onClick={async () => {
+                        if (!telegramToken.trim() || !telegramChatId.trim()) {
+                          toast.error('Hãy nhập Bot Token & Chat ID rồi lưu trước nhé!')
+                          return
+                        }
+                        setIsActivatingAiChat(true)
+                        try {
+                          await notificationService.updateSettings(buildTelegramSettingsPayload())
+                          const res = await notificationService.setupTelegramWebhook()
+                          toast.success(`🤖 Đã bật Chat AI 2 chiều thành công! (${res.webhook_url})`)
+                          refreshWebhookStatus()
+                        } catch (err: any) {
+                          toast.error(err?.message || 'Không thể kích hoạt Webhook AI')
+                        } finally {
+                          setIsActivatingAiChat(false)
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs transition active:scale-95 disabled:opacity-50 cursor-pointer shrink-0"
+                    >
+                      {isActivatingAiChat
+                        ? 'Đang kết nối...'
+                        : webhookStatus?.webhook_active
+                        ? '🔄 Làm mới kết nối AI'
+                        : '🚀 Kích Hoạt Chat AI 2 Chiều'}
+                    </button>
+                  </div>
+                  <div className="text-[10px] text-emerald-200/80 bg-black/35 px-2.5 py-1.5 rounded-xl border border-white/10">
+                    💡 Thử nhắn cho Bot: <i>"Nay tui học môn gì thế?"</i> • <i>"Đi học về mệt ghé ăn phở 45k"</i> • <i>"Tối nay nhắc tui ôn chương 2 nhé"</i>
                   </div>
                 </div>
 

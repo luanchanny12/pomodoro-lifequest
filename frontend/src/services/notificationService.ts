@@ -22,6 +22,17 @@ export interface BackendNotificationSettings {
   updated_at: string
 }
 
+export interface TelegramWebhookStatus {
+  configured: boolean
+  webhook_active: boolean
+  webhook_url: string
+  pending_update_count: number
+  ai_ready: boolean
+  ai_model: string
+  bot_username?: string | null
+  last_error_message?: string | null
+}
+
 export const notificationService = {
   getSettings: async (): Promise<BackendNotificationSettings> => {
     const res = await api.get('/notifications/settings')
@@ -93,6 +104,19 @@ export const notificationService = {
     force: boolean = false
   ): Promise<{ status: string; sent_any: boolean; details: string[] }> => {
     const res = await api.post(`/notifications/telegram-trigger-check?force=${force}`)
+    return res.data
+  },
+
+  getTelegramWebhookStatus: async (): Promise<TelegramWebhookStatus> => {
+    const res = await api.get('/notifications/telegram-webhook-status')
+    return res.data
+  },
+
+  setupTelegramWebhook: async (
+    publicUrl?: string
+  ): Promise<{ status: string; webhook_url: string }> => {
+    const qs = publicUrl ? `?public_url=${encodeURIComponent(publicUrl)}` : ''
+    const res = await api.post(`/notifications/telegram-setup-webhook${qs}`)
     return res.data
   },
 }

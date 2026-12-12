@@ -850,6 +850,20 @@ def update_notification_settings(
     setting.updated_at = datetime.datetime.utcnow()
     db.commit()
     db.refresh(setting)
+
+    # Nếu chạy trên Cloud và người dùng vừa lưu Bot Token hợp lệ, tự động đăng ký Webhook 2 chiều
+    if (
+        not os.getenv("TESTING")
+        and (os.getenv("RENDER") or os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BACKEND_PUBLIC_URL"))
+        and setting.telegram_enabled
+        and setting.telegram_bot_token
+    ):
+        try:
+            from app.routers.focus.telegram_chat import register_telegram_webhook_for_token
+            register_telegram_webhook_for_token(setting.telegram_bot_token)
+        except Exception:
+            pass
+
     return setting
 
 

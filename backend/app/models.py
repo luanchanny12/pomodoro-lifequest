@@ -686,6 +686,23 @@ class PhenikaaSyncSetting(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class TelegramChatMessage(Base):
+    """Lưu lịch sử trò chuyện AI trên Telegram, hành động gợi ý/hoàn tác và chống trùng update_id."""
+    __tablename__ = "telegram_chat_messages"
+    __table_args__ = (
+        Index("idx_tg_chat_user_created", "user_id", "created_at"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    chat_id = Column(String, nullable=False, index=True)
+    telegram_update_id = Column(Integer, nullable=True, unique=True, index=True)
+    role = Column(String, nullable=False)  # "user" | "assistant"
+    content = Column(Text, nullable=False)
+    action_meta = Column(Text, nullable=True)  # JSON lưu trạng thái action (EXECUTE / SUGGEST / UNDONE)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+
 
 
 

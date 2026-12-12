@@ -1119,6 +1119,17 @@ class WindowsToastRequest(BaseModel):
     message: str
 
 
+class TelegramWebhookStatusResponse(BaseModel):
+    configured: bool
+    webhook_active: bool
+    webhook_url: str = ""
+    pending_update_count: int = 0
+    ai_ready: bool = False
+    ai_model: str = "gemini-2.5-flash"
+    bot_username: Optional[str] = None
+    last_error_message: Optional[str] = None
+
+
 # =====================================================================
 # AI Breakdown, Schedule Proposal, NotebookLM Studio & Batch Rollback Schemas
 # =====================================================================

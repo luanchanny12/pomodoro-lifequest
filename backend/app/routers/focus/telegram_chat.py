@@ -1,13 +1,16 @@
 import json
+import os
 import re
+import time
 import urllib.request
+import urllib.parse
 import urllib.error
-from typing import Optional, Dict, Any
-from fastapi import APIRouter, Depends, Request, Response, HTTPException, status, Query
+from typing import Optional, Dict, Any, List
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
-from app.database import get_db
+from app.database import get_db, SessionLocal
 import datetime
 from app.models import (
     NotificationSetting,
@@ -17,13 +20,19 @@ from app.models import (
     GigShiftPlan,
     SchoolClassSchedule,
     SchoolClassAttendance,
+    TelegramChatMessage,
 )
+from app.schemas import TelegramWebhookStatusResponse
 from app.models_auth import User
-from app.routers.auth import get_current_user_optional
+from app.routers.auth import get_current_user_optional, get_current_user
 from app.routers.focus.common import _get_real_user, vn_today, vn_now
 from app.services.phenikaa_sync import is_class_scheduled_on_date
 
 router = APIRouter()
+
+DEFAULT_CLOUD_BACKEND_URL = "https://pomodoro-lifequest.onrender.com"
+_local_poll_offsets: Dict[str, int] = {}
+_webhook_active_cache: Dict[str, tuple] = {}  # token -> (checked_ts, has_webhook_bool)
 
 
 def send_telegram_interactive_msg(
@@ -31,14 +40,16 @@ def send_telegram_interactive_msg(
     chat_id: str,
     text: str,
     reply_markup: Optional[Dict[str, Any]] = None,
+    parse_mode: Optional[str] = "HTML",
 ) -> dict:
-    """Gửi tin nhắn Telegram kèm bàn phím inline hoặc markup tương tác."""
+    """Gửi tin nhắn Telegram kèm bàn phím inline hoặc markup tương tác (tự fallback plain text nếu lỗi thẻ HTML)."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     body: Dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
-        "parse_mode": "HTML",
     }
+    if parse_mode:
+        body["parse_mode"] = parse_mode
     if reply_markup:
         body["reply_markup"] = reply_markup
 
@@ -50,6 +61,23 @@ def send_telegram_interactive_msg(
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as he:
+        err_txt = he.read().decode("utf-8", errors="ignore")
+        if parse_mode and "can't parse entities" in err_txt.lower():
+            return send_telegram_interactive_msg(token, chat_id, text, reply_markup=reply_markup, parse_mode=None)
+        return {"ok": False, "error": err_txt}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def send_telegram_chat_action(token: str, chat_id: str, action: str = "typing") -> dict:
+    """Hiển thị trạng thái 'Bot đang gõ...' (typing) trên Telegram trong lúc chờ AI suy nghĩ."""
+    url = f"https://api.telegram.org/bot{token}/sendChatAction"
+    payload = json.dumps({"chat_id": chat_id, "action": action}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
             return json.loads(response.read().decode("utf-8"))
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -218,18 +246,60 @@ def notify_gig_income_detected(
     return res.get("ok", False)
 
 
+def _run_ai_conversation_worker(
+    user_id: Optional[int],
+    token: str,
+    chat_id: str,
+    user_text: str,
+    update_id: Optional[int],
+) -> None:
+    """Chạy hội thoại AI với phiên DB độc lập để trả 200 OK tức thì cho Telegram Webhook."""
+    from app.services.telegram_ai_service import handle_natural_telegram_conversation
+
+    worker_db = SessionLocal()
+    try:
+        user_obj = worker_db.query(User).filter(User.id == user_id).first() if user_id else None
+        result = handle_natural_telegram_conversation(
+            db=worker_db,
+            user=user_obj,
+            chat_id=chat_id,
+            user_text=user_text,
+            update_id=update_id,
+        )
+        if not result:
+            return
+        chunks: List[str] = result.get("html_chunks") or []
+        markup = result.get("reply_markup")
+        for idx, chunk in enumerate(chunks):
+            attach_markup = markup if idx == len(chunks) - 1 else None
+            send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=attach_markup)
+    finally:
+        worker_db.close()
+
+
 @router.post("/telegram-webhook")
 async def telegram_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     """
-    Webhook tiếp nhận tin nhắn và tương tác nút bấm trực tiếp từ Telegram Bot.
+    Webhook tiếp nhận tin nhắn trò chuyện AI 2 chiều và tương tác nút bấm trực tiếp từ Telegram Bot.
     """
     try:
         body = await request.json()
     except Exception:
         return {"ok": False, "detail": "Invalid JSON"}
+
+    return process_telegram_update_payload(body, db, background_tasks=background_tasks)
+
+
+def process_telegram_update_payload(
+    body: Dict[str, Any],
+    db: Session,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> Dict[str, Any]:
+    update_id = body.get("update_id")
 
     # 1. XỬ LÝ KHI NGƯỜI DÙNG BẤM NÚT (CALLBACK QUERY)
     if "callback_query" in body:
@@ -249,6 +319,88 @@ async def telegram_webhook(
 
         if not token:
             return {"ok": True}
+
+        # Nút Xác nhận / Bỏ qua / Hoàn tác hành động của Trợ lý AI: ai_confirm_<id>, ai_skip_<id>, ai_undo_<id>
+        ai_cb_match = re.match(r"^ai_(confirm|skip|undo)_(\d+)$", data)
+        if ai_cb_match:
+            from app.services.telegram_ai_service import (
+                execute_single_ai_action,
+                format_ai_text_for_telegram_html,
+                resolve_friendly_first_name,
+                undo_executed_ai_actions,
+            )
+
+            ai_act = ai_cb_match.group(1)
+            ai_msg_id = int(ai_cb_match.group(2))
+            chat_row = (
+                db.query(TelegramChatMessage)
+                .filter(TelegramChatMessage.id == ai_msg_id, TelegramChatMessage.chat_id == chat_id)
+                .first()
+            )
+            if not chat_row or not chat_row.action_meta:
+                answer_telegram_callback(token, cq_id, "Thao tác này không còn hiệu lực!")
+                return {"ok": True}
+
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            friendly_name = resolve_friendly_first_name(user_obj)
+            try:
+                meta = json.loads(chat_row.action_meta)
+            except Exception:
+                meta = {}
+
+            base_html = format_ai_text_for_telegram_html(chat_row.content)
+
+            if ai_act == "confirm":
+                if meta.get("mode") != "SUGGESTED":
+                    answer_telegram_callback(token, cq_id, "Khoản này đã được xử lý rồi nha!")
+                    return {"ok": True}
+                executed = []
+                for prop in meta.get("proposals") or []:
+                    res_exec = execute_single_ai_action(db, user_obj, prop)
+                    if res_exec:
+                        executed.append(res_exec)
+                chat_row.action_meta = json.dumps({"mode": "EXECUTED", "items": executed}, ensure_ascii=False)
+                db.commit()
+                summary_txt = "\n".join(f"✅ <code>{it['summary']}</code>" for it in executed) or "✅ Đã thực hiện xong!"
+                answer_telegram_callback(token, cq_id, f"Tui đã ghi sổ cho {friendly_name} rồi nha!")
+                undo_markup = {
+                    "inline_keyboard": [
+                        [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{chat_row.id}"}]
+                    ]
+                }
+                edit_telegram_msg(token, chat_id, message_id, f"{base_html}\n\n{summary_txt}", reply_markup=undo_markup)
+                return {"ok": True}
+
+            if ai_act == "skip":
+                chat_row.action_meta = json.dumps({"mode": "SKIPPED"}, ensure_ascii=False)
+                db.commit()
+                answer_telegram_callback(token, cq_id, f"Okela {friendly_name}, tui không ghi khoản này nhé!")
+                edit_telegram_msg(
+                    token,
+                    chat_id,
+                    message_id,
+                    f"{base_html}\n\n<i>(Đã bỏ qua không ghi sổ theo ý {friendly_name})</i>",
+                    reply_markup={"inline_keyboard": []},
+                )
+                return {"ok": True}
+
+            if ai_act == "undo":
+                if meta.get("mode") != "EXECUTED":
+                    answer_telegram_callback(token, cq_id, "Thao tác này đã được hoàn tác trước đó!")
+                    return {"ok": True}
+                undone_list = undo_executed_ai_actions(db, user_obj, meta.get("items") or [])
+                chat_row.action_meta = json.dumps({"mode": "UNDONE"}, ensure_ascii=False)
+                db.commit()
+                undone_note = "; ".join(undone_list) if undone_list else "Đã hoàn tác thành công"
+                answer_telegram_callback(token, cq_id, "Đã hoàn tác!")
+                edit_telegram_msg(
+                    token,
+                    chat_id,
+                    message_id,
+                    f"{base_html}\n\n↩️ <i>{undone_note}</i>",
+                    reply_markup={"inline_keyboard": []},
+                )
+                return {"ok": True}
 
         # Nút Điểm danh đi học: attend_yes_<schedule_id>_<YYYY-MM-DD>, attend_off_..., attend_undo_...
         attend_match = re.match(r"^attend_(yes|off|undo)_(\d+)_(\d{4}-\d{2}-\d{2})$", data)
@@ -494,20 +646,35 @@ async def telegram_webhook(
 
         text_lower = text.lower()
 
+        user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+        from app.services.telegram_ai_service import resolve_friendly_first_name
+        friendly_name = resolve_friendly_first_name(user_obj)
+
         # Lệnh /start hoặc /help
         if text_lower in ["/start", "/help", "tro giup", "menu"]:
             help_msg = (
-                f"👋 <b>Chào bạn! Mình là Trợ Lý Quản Lý Thời Gian & Hũ Tài Chính.</b>\n\n"
-                f"Các lệnh hỗ trợ:\n"
-                f"• <code>/hu</code>: Xem số dư các hũ tài chính & mục tiêu Tết\n"
+                f"👋 <b>Chào {friendly_name}! Tui là người bạn đồng hành AI của {friendly_name} trên Telegram đây!</b>\n\n"
+                f"💬 <b>Nhắn tin tự nhiên với tui như một con AI:</b>\n"
+                f"• Tâm sự chuyện học hành, hỏi bài tập, nhờ giải thích code/tiếng Anh\n"
+                f"• Hỏi tự do: <i>\"Nay tui có môn gì trên Phenikaa?\"</i>, <i>\"Xếp lịch chạy xe tuần này sao cho hợp lý?\"</i>\n"
+                f"• Kể chuyện hoặc nhờ ghi sổ: <i>\"Nay đi học mệt ghé ăn phở 45k\"</i>, <i>\"Tối nay nhắc tui làm ngữ pháp A1\"</i>\n\n"
+                f"⚡ <b>Lệnh xem nhanh:</b>\n"
+                f"• <code>/hu</code>: Xem số dư các hũ tài chính & mục tiêu\n"
                 f"• <code>/lich</code>: Xem thời khóa biểu trường & ca chạy hôm nay\n"
-                f"• <code>/advice</code>: Nhận lời khuyên AI cân bằng học & kiếm tiền\n\n"
-                f"💡 <b>Ghi chép nhanh:</b>\n"
-                f"• Gõ <code>chi 50k an trua</code> hoặc <code>tieu 40k xang</code> để trừ hũ\n"
-                f"• Gõ <code>chay duoc 250k</code> để nạp tiền ca chạy 10h-14h\n"
-                f"• Hoặc chỉ cần chuyển khoản trên App ngân hàng, Bot sẽ tự động hỏi bạn ngay!"
+                f"• <code>/clear</code>: Xóa lịch sử hội thoại cũ để đổi chủ đề mới"
             )
             send_telegram_interactive_msg(token, chat_id, help_msg)
+            return {"ok": True}
+
+        # Lệnh /clear hoặc /reset xóa ngữ cảnh hội thoại AI
+        if text_lower in ["/clear", "/reset", "/new"]:
+            db.query(TelegramChatMessage).filter(TelegramChatMessage.chat_id == chat_id).delete(synchronize_session=False)
+            db.commit()
+            send_telegram_interactive_msg(
+                token,
+                chat_id,
+                f"🧹 Tui đã dọn sạch bộ nhớ cuộc trò chuyện cũ rồi nha <b>{friendly_name}</b>! Giờ mình bắt đầu chủ đề mới nào 😊",
+            )
             return {"ok": True}
 
         # Lệnh /hu
@@ -596,8 +763,8 @@ async def telegram_webhook(
             send_telegram_interactive_msg(token, chat_id, "\n".join(lines))
             return {"ok": True}
 
-        # Nhắn tin nhanh chi tiêu: e.g. "chi 50k an trua", "tieu 40k xang"
-        match_chi = re.search(r"(?:chi|tieu|mua|ck)\s+(\d+)(?:k|000)?(?:\s+(.*))?", text_lower)
+        # Lệnh gõ tắt nhanh chi tiêu ở đầu câu: e.g. "chi 50k an trua", "tieu 40k xang"
+        match_chi = re.match(r"^(?:chi|tieu)\s+(\d+)(?:k|000)?(?:\s+(.*))?$", text_lower)
         if match_chi:
             val_num = int(match_chi.group(1))
             amt = val_num * 1000 if ("k" in text_lower or val_num < 1000) else val_num
@@ -625,32 +792,210 @@ async def telegram_webhook(
                 )
                 return {"ok": True}
 
-        # Nhắn tin nhanh nạp ca chạy: e.g. "chay duoc 260k", "kiem duoc 270k"
-        match_chay = re.search(r"(?:chay|kiem|thu nhap|nhan)\s+(?:duoc\s+)?(\d+)(?:k|000)?", text_lower)
+        # Lệnh gõ tắt nhanh nạp ca chạy ở đầu câu: e.g. "chay duoc 260k", "kiem duoc 270k"
+        match_chay = re.match(r"^(?:chay|kiem)\s+(?:duoc\s+)?(\d+)(?:k|000)?$", text_lower)
         if match_chay:
             val_num = int(match_chay.group(1))
             amt = val_num * 1000 if ("k" in text_lower or val_num < 1000) else val_num
-            # Kích hoạt flow hỏi phân bổ
             notify_gig_income_detected(db, user_id, amt, "Tin nhắn báo từ người dùng")
             return {"ok": True}
 
-        # Phản hồi mặc định
-        send_telegram_interactive_msg(
-            token, chat_id,
-            "Mình đã nhận được tin nhắn! Bạn có thể gõ <code>/hu</code> để xem hũ, <code>/lich</code> để xem lịch hôm nay hoặc <code>chi 50k ăn trưa</code> để ghi nhanh nhé."
-        )
+        # Mọi tin nhắn tự nhiên, tâm sự, hỏi bài, hỏi lịch, kể chuyện chi tiêu -> Trợ lý AI Gemini xử lý!
+        send_telegram_chat_action(token, chat_id, action="typing")
+        if background_tasks is not None:
+            background_tasks.add_task(
+                _run_ai_conversation_worker,
+                user_id,
+                token,
+                chat_id,
+                text,
+                update_id,
+            )
+        else:
+            _run_ai_conversation_worker(user_id, token, chat_id, text, update_id)
         return {"ok": True}
 
     return {"ok": True}
 
 
-@router.post("/telegram-setup-webhook")
-def setup_telegram_webhook(
-    public_url: str = Query(..., description="URL công khai của backend (e.g. https://your-domain.com)"),
+def get_telegram_webhook_info_raw(token: str) -> Dict[str, Any]:
+    api_url = f"https://api.telegram.org/bot{token.strip()}/getWebhookInfo"
+    req = urllib.request.Request(api_url)
+    with urllib.request.urlopen(req, timeout=8) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def register_telegram_webhook_for_token(token: str, public_url: Optional[str] = None) -> Dict[str, Any]:
+    clean_token = token.strip()
+    resolved_base = (
+        (public_url or "").strip()
+        or (os.getenv("RENDER_EXTERNAL_URL") or "").strip()
+        or (os.getenv("BACKEND_PUBLIC_URL") or "").strip()
+        or DEFAULT_CLOUD_BACKEND_URL
+    ).rstrip("/")
+    webhook_url = f"{resolved_base}/api/notifications/telegram-webhook"
+    params = urllib.parse.urlencode({
+        "url": webhook_url,
+        "allowed_updates": json.dumps(["message", "callback_query"]),
+    })
+    api_url = f"https://api.telegram.org/bot{clean_token}/setWebhook?{params}"
+    req = urllib.request.Request(api_url)
+    with urllib.request.urlopen(req, timeout=10) as response:
+        res_data = json.loads(response.read().decode("utf-8"))
+        _webhook_active_cache[clean_token] = (time.time(), bool(res_data.get("ok")))
+        return {
+            "status": "success" if res_data.get("ok") else "error",
+            "webhook_url": webhook_url,
+            "telegram_response": res_data,
+        }
+
+
+def ensure_all_cloud_telegram_webhooks(db: Session) -> None:
+    """Khi chạy trên Cloud (Render), tự động đảm bảo các Bot đã bật đều đăng ký Webhook 2 chiều."""
+    is_cloud = bool(os.getenv("RENDER") or os.getenv("RENDER_EXTERNAL_URL") or os.getenv("BACKEND_PUBLIC_URL"))
+    if not is_cloud or os.getenv("TESTING"):
+        return
+    settings = (
+        db.query(NotificationSetting)
+        .filter(
+            NotificationSetting.telegram_enabled == True,
+            NotificationSetting.telegram_bot_token.isnot(None),
+        )
+        .all()
+    )
+    for s in settings:
+        tok = (s.telegram_bot_token or "").strip()
+        if not tok:
+            continue
+        try:
+            info = get_telegram_webhook_info_raw(tok)
+            current_url = (info.get("result") or {}).get("url") or ""
+            if "/api/notifications/telegram-webhook" not in current_url:
+                register_telegram_webhook_for_token(tok)
+        except Exception:
+            pass
+
+
+def poll_telegram_updates_if_no_webhook(db: Session) -> None:
+    """
+    Dự phòng khi chạy máy cá nhân (Localhost chưa gán Webhook):
+    tự động gọi getUpdates nhẹ nhàng để chat AI hoạt động ngay mà không cần mở tunnel.
+    Nếu Bot đã có Webhook Cloud, hàm này tự nhường hoàn toàn để không gây xung đột 409.
+    """
+    if os.getenv("TESTING") or os.getenv("RENDER"):
+        return
+    settings = (
+        db.query(NotificationSetting)
+        .filter(
+            NotificationSetting.telegram_enabled == True,
+            NotificationSetting.telegram_bot_token.isnot(None),
+            NotificationSetting.telegram_chat_id.isnot(None),
+        )
+        .all()
+    )
+    now_ts = time.time()
+    for s in settings:
+        tok = (s.telegram_bot_token or "").strip()
+        if not tok:
+            continue
+        cached = _webhook_active_cache.get(tok)
+        if not cached or (now_ts - cached[0]) > 300:
+            try:
+                info = get_telegram_webhook_info_raw(tok)
+                wh_url = (info.get("result") or {}).get("url") or ""
+                has_wh = bool(wh_url)
+                _webhook_active_cache[tok] = (now_ts, has_wh)
+            except Exception:
+                continue
+        else:
+            has_wh = cached[1]
+
+        if has_wh:
+            continue
+
+        offset = _local_poll_offsets.get(tok, 0)
+        qs = f"?timeout=1&allowed_updates={urllib.parse.quote(json.dumps(['message', 'callback_query']))}"
+        if offset > 0:
+            qs += f"&offset={offset}"
+        try:
+            req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/getUpdates{qs}")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if not data.get("ok"):
+                continue
+            for upd in data.get("result") or []:
+                uid_num = upd.get("update_id", 0)
+                if uid_num >= offset:
+                    _local_poll_offsets[tok] = uid_num + 1
+                process_telegram_update_payload(upd, db, background_tasks=None)
+        except Exception:
+            continue
+
+
+@router.get("/telegram-webhook-status", response_model=TelegramWebhookStatusResponse)
+def get_telegram_webhook_status(
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_current_user_optional),
 ):
-    """Cài đặt Webhook URL cho Telegram Bot để nhận tin nhắn 2 chiều và bấm nút inline."""
+    """Kiểm tra trạng thái kết nối Chat AI 2 chiều của Telegram Bot."""
+    real_user = _get_real_user(user)
+    if not real_user:
+        return TelegramWebhookStatusResponse(configured=False, webhook_active=False)
+
+    setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == real_user.id).first()
+    tok = (setting.telegram_bot_token or "").strip() if setting else ""
+    ai_ready = bool((os.getenv("GEMINI_API_KEY") or "").strip())
+    ai_model = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+
+    if not tok:
+        return TelegramWebhookStatusResponse(
+            configured=False,
+            webhook_active=False,
+            ai_ready=ai_ready,
+            ai_model=ai_model,
+        )
+
+    wh_url = ""
+    pending_cnt = 0
+    last_err = None
+    bot_username = None
+    try:
+        info = get_telegram_webhook_info_raw(tok)
+        res = info.get("result") or {}
+        wh_url = res.get("url") or ""
+        pending_cnt = int(res.get("pending_update_count") or 0)
+        last_err = res.get("last_error_message")
+    except Exception as exc:
+        last_err = str(exc)
+
+    try:
+        me_req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/getMe")
+        with urllib.request.urlopen(me_req, timeout=5) as me_res:
+            me_data = json.loads(me_res.read().decode("utf-8"))
+            if me_data.get("ok"):
+                bot_username = (me_data.get("result") or {}).get("username")
+    except Exception:
+        pass
+
+    return TelegramWebhookStatusResponse(
+        configured=True,
+        webhook_active=bool(wh_url and "/api/notifications/telegram-webhook" in wh_url),
+        webhook_url=wh_url,
+        pending_update_count=pending_cnt,
+        ai_ready=ai_ready,
+        ai_model=ai_model,
+        bot_username=bot_username,
+        last_error_message=last_err,
+    )
+
+
+@router.post("/telegram-setup-webhook")
+def setup_telegram_webhook(
+    public_url: Optional[str] = Query(None, description="URL công khai của backend (mặc định dùng Cloud Render URL)"),
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Cài đặt Webhook URL cho Telegram Bot để nhận tin nhắn AI 2 chiều và bấm nút inline."""
     real_user = _get_real_user(user)
     user_id = real_user.id if real_user else None
 
@@ -659,20 +1004,9 @@ def setup_telegram_webhook(
     ).first()
 
     if not setting or not setting.telegram_bot_token:
-        raise HTTPException(status_code=400, detail="Chưa cấu hình Telegram Bot Token!")
-
-    token = setting.telegram_bot_token.strip()
-    webhook_url = f"{public_url.rstrip('/')}/api/notifications/telegram-webhook"
-    api_url = f"https://api.telegram.org/bot{token}/setWebhook?url={webhook_url}"
+        raise HTTPException(status_code=400, detail="Chưa cấu hình Telegram Bot Token! Hãy lưu Bot Token trước.")
 
     try:
-        req = urllib.request.Request(api_url)
-        with urllib.request.urlopen(req, timeout=10) as response:
-            res_data = json.loads(response.read().decode("utf-8"))
-            return {
-                "status": "success",
-                "webhook_url": webhook_url,
-                "telegram_response": res_data,
-            }
+        return register_telegram_webhook_for_token(setting.telegram_bot_token, public_url=public_url)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi khi thiết lập Telegram Webhook: {str(e)}")
