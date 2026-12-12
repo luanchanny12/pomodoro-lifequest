@@ -96,6 +96,7 @@ def ensure_schema_columns(db_engine):
         ("notification_settings", "last_school_daily_sent_date", "VARCHAR"),
         ("notification_settings", "telegram_pre_class_enabled", "BOOLEAN DEFAULT TRUE"),
         ("notification_settings", "pre_class_reminder_minutes", "INTEGER DEFAULT 60"),
+        ("notification_settings", "ai_persona_memory", "TEXT"),
         ("players", "user_id", "INTEGER"),
         ("study_session_logs", "user_id", "INTEGER"),
         ("users", "is_admin", "BOOLEAN DEFAULT FALSE"),

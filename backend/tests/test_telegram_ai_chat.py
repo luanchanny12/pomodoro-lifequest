@@ -458,3 +458,314 @@ def test_quick_buttons_real_jars_subgoals_real_schedule_and_admin_conflict_guard
             db.commit()
             db.close()
 
+
+def test_multi_expense_natural_sentence_confirm_and_undo(tg_ai_user, monkeypatch):
+    """
+    Kiểm tra đúng câu thực tế trên ảnh chụp Telegram của người dùng:
+    'nay tôi tiêu 100k uống nước 50k cho hộp cóc'
+    - Cả fallback tự nhiên lẫn Gemini đa hành động đều tách thành 2 khoản: 100.000đ + 50.000đ.
+    - Nút xác nhận gộp hiển thị: '✅ Ghi cả 2 khoản chi (-150,000đ)'.
+    - Khi bấm xác nhận: trừ đủ 150.000đ (tạo 2 JarTransaction); khi bấm Hoàn tác: hoàn đủ +150.000đ!
+    """
+    from app.routers.focus import telegram_chat as tg_router
+    from app.services import telegram_ai_service as ai_svc
+
+    sent_messages = []
+    edited_messages = []
+
+    monkeypatch.setattr(tg_router, "send_telegram_chat_action", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(tg_router, "answer_telegram_callback", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(
+        tg_router,
+        "send_telegram_interactive_msg",
+        lambda tok, cid, txt, reply_markup=None, parse_mode="HTML": (
+            sent_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+    monkeypatch.setattr(
+        tg_router,
+        "edit_telegram_msg",
+        lambda tok, cid, mid, txt, reply_markup=None: (
+            edited_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+
+    # Kiểm tra cả bộ tách đa khoản dự phòng khi Gemini không trả về
+    fallback_res = ai_svc.build_fallback_agent_response(
+        "Luân",
+        "nay tôi tiêu 100k uống nước 50k cho hộp cóc",
+        "",
+    )
+    assert len(fallback_res["actions"]) == 2
+    assert fallback_res["actions"][0]["amount"] == 100000
+    assert fallback_res["actions"][1]["amount"] == 50000
+
+    # Cho phép đi qua luồng fallback thực tế (hoặc Gemini trả về 2 actions tương đương)
+    monkeypatch.setattr(ai_svc, "call_gemini_telegram_agent", lambda *a, **kw: None)
+
+    headers = tg_ai_user["headers"]
+    chat_id = int(tg_ai_user["chat_id"])
+
+    jars = client.get("/api/finance/jars", headers=headers).json()
+    living_id = next(j["id"] for j in jars if j["jar_type"] == "LIVING")
+    client.post(
+        "/api/finance/income",
+        headers=headers,
+        json={"amount": 500000, "jar_id": living_id, "description": "Nạp đầu ngày"},
+    )
+
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 920001,
+            "message": {
+                "message_id": 21,
+                "chat": {"id": chat_id},
+                "text": "nay tôi tiêu 100k uống nước 50k cho hộp cóc",
+            },
+        },
+    )
+    assert len(sent_messages) == 1
+    kb_row = sent_messages[0]["markup"]["inline_keyboard"][0]
+    assert kb_row[0]["text"] == "✅ Ghi cả 2 khoản chi (-150,000đ)"
+    confirm_cb = kb_row[0]["callback_data"]
+
+    # Bấm xác nhận ghi cả 2 khoản (-150.000đ)
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 920002,
+            "callback_query": {
+                "id": "cq_multi_1",
+                "data": confirm_cb,
+                "message": {"message_id": 22, "chat": {"id": chat_id}},
+            },
+        },
+    )
+    jars_after = client.get("/api/finance/jars", headers=headers).json()
+    assert next(j["current_balance"] for j in jars_after if j["id"] == living_id) == 350000
+
+    # Bấm Hoàn tác -> hoàn trả đủ cả 2 khoản về 500.000đ
+    undo_cb = edited_messages[-1]["markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 920003,
+            "callback_query": {
+                "id": "cq_multi_undo",
+                "data": undo_cb,
+                "message": {"message_id": 22, "chat": {"id": chat_id}},
+            },
+        },
+    )
+    jars_restored = client.get("/api/finance/jars", headers=headers).json()
+    assert next(j["current_balance"] for j in jars_restored if j["id"] == living_id) == 500000
+
+
+def test_multi_account_isolation_no_phenikaa_leak_and_persona_memory(tg_ai_user, monkeypatch):
+    """
+    1. Tài khoản người dùng khác (VD: 'khánh ngọc') không bật đồng bộ Phenikaa:
+       - GET /api/finance/school-schedule trả về [] (0 môn Phenikaa của Luân).
+       - GET /api/focus/deadlines không tự động chèn 7 môn K17 của Luân.
+       - Hồ sơ AI build_user_live_context xưng 'tui - Khánh Ngọc' và ghi rõ CHƯA CÓ lịch học trường.
+    2. Khi người dùng tâm sự thói quen mới + muốn dời việc quá tải sang ngày mai (RESCHEDULE_TASK):
+       - personal_memory_to_save được lưu vào NotificationSetting.ai_persona_memory và xuất hiện ở lượt chat sau.
+       - RESCHEDULE_TASK dời đúng ngày và hỗ trợ Hoàn tác trả về ngày cũ.
+    3. Hàm call_gemini_telegram_agent bỏ qua an toàn phần thought nội bộ của Gemini 2.5 Flash.
+    """
+    from app.models import PhenikaaSyncSetting, SchoolClassSchedule
+    from app.routers.focus import telegram_chat as tg_router
+    from app.services import telegram_ai_service as ai_svc
+
+    db = SessionLocal()
+    kn_user_id = None
+    kn_chat_id = "8887776669"
+    try:
+        kn = db.query(User).filter(User.username == "khanhngoc_ai_test").first()
+        if not kn:
+            pwd_hash, salt = hash_password("KhanhNgoc@123")
+            kn = User(
+                username="khanhngoc_ai_test",
+                display_name="khánh ngọc",
+                password_hash=pwd_hash,
+                salt=salt,
+                is_active=True,
+            )
+            db.add(kn)
+            db.commit()
+            db.refresh(kn)
+        kn_user_id = kn.id
+
+        db.query(SchoolClassSchedule).filter(SchoolClassSchedule.user_id == kn.id).delete()
+        db.query(PhenikaaSyncSetting).filter(PhenikaaSyncSetting.user_id == kn.id).delete()
+        db.query(TelegramChatMessage).filter(TelegramChatMessage.chat_id == kn_chat_id).delete()
+        db.query(DailyMatrixTask).filter(DailyMatrixTask.user_id == kn.id).delete()
+
+        ns_kn = db.query(NotificationSetting).filter(NotificationSetting.user_id == kn.id).first()
+        if not ns_kn:
+            ns_kn = NotificationSetting(
+                user_id=kn.id,
+                telegram_enabled=True,
+                telegram_bot_token="111222333:FAKE_KN_TOKEN",
+                telegram_chat_id=kn_chat_id,
+                ai_persona_memory=None,
+            )
+            db.add(ns_kn)
+        else:
+            ns_kn.telegram_enabled = True
+            ns_kn.telegram_bot_token = "111222333:FAKE_KN_TOKEN"
+            ns_kn.telegram_chat_id = kn_chat_id
+            ns_kn.ai_persona_memory = None
+        db.commit()
+
+        assert resolve_friendly_first_name(kn) == "Khánh Ngọc"
+        kn_headers = {"Authorization": f"Bearer {create_access_token(kn.id, kn.username, kn.salt)}"}
+    finally:
+        db.close()
+
+    # 1. API lịch học & deadlines của Khánh Ngọc hoàn toàn sạch, không bị nhiễm 7 môn Phenikaa của Luân
+    sched_res = client.get("/api/finance/school-schedule", headers=kn_headers)
+    assert sched_res.status_code == 200
+    assert sched_res.json() == []
+
+    dl_res = client.get("/api/focus/deadlines", headers=kn_headers)
+    assert dl_res.status_code == 200
+    assert all(it.get("type") != "school_class" for it in dl_res.json()["items"])
+
+    db = SessionLocal()
+    try:
+        kn_obj = db.query(User).filter(User.id == kn_user_id).first()
+        ctx_initial = ai_svc.build_user_live_context(db, kn_obj)
+        assert "Khánh Ngọc" in ctx_initial
+        assert "CHƯA CÓ lịch học trường nào" in ctx_initial
+        assert "Quản trị dự án CNTT" not in ctx_initial
+    finally:
+        db.close()
+
+    # 2. Tâm sự mệt mỏi + tiết lộ thói quen cá nhân + dời việc sang ngày mai (RESCHEDULE_TASK)
+    today = vn_today()
+    tomorrow = today + datetime.timedelta(days=1)
+    t_res = client.post(
+        "/api/focus/matrix",
+        headers=kn_headers,
+        json={"title": "Viết tiểu luận Kinh tế vĩ mô", "quadrant": 1, "date": today.isoformat()},
+    )
+    kn_task_id = t_res.json()["id"]
+
+    sent_messages = []
+    edited_messages = []
+    captured_contexts = []
+
+    monkeypatch.setattr(tg_router, "send_telegram_chat_action", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(tg_router, "answer_telegram_callback", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(
+        tg_router,
+        "send_telegram_interactive_msg",
+        lambda tok, cid, txt, reply_markup=None, parse_mode="HTML": (
+            sent_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+    monkeypatch.setattr(
+        tg_router,
+        "edit_telegram_msg",
+        lambda tok, cid, mid, txt, reply_markup=None: (
+            edited_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+
+    def fake_gemini_kn(friendly_name, user_message, history, live_context):
+        assert friendly_name == "Khánh Ngọc"
+        captured_contexts.append(live_context)
+        if "mệt" in user_message.lower():
+            return {
+                "reply": "Thương Khánh Ngọc ghê, đi làm part-time về tối muộn mệt rã rời rồi thì đừng cố ép bản thân nha! Để tui dời bài tiểu luận Kinh tế vĩ mô sang sáng mai cho Khánh Ngọc nghỉ ngơi nhé?",
+                "personal_memory_to_save": "Sinh viên Kinh tế, buổi tối đi làm part-time nên thích học vào buổi sáng",
+                "actions": [
+                    {
+                        "mode": "EXECUTE",
+                        "type": "RESCHEDULE_TASK",
+                        "title": "Viết tiểu luận Kinh tế vĩ mô",
+                        "date": tomorrow.isoformat(),
+                    }
+                ],
+            }
+        return {"reply": "Chào buổi sáng Khánh Ngọc nha!", "actions": []}
+
+    monkeypatch.setattr(ai_svc, "call_gemini_telegram_agent", fake_gemini_kn)
+
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 930001,
+            "message": {
+                "message_id": 31,
+                "chat": {"id": int(kn_chat_id)},
+                "text": "Huhu nay đi làm thêm về mệt quá chả viết nổi tiểu luận Kinh tế vĩ mô, dời sang mai giúp mình đi",
+            },
+        },
+    )
+
+    # Kiểm tra công việc đã được dời sang ngày mai
+    tomorrow_tasks = client.get(
+        f"/api/focus/matrix?date={tomorrow.isoformat()}",
+        headers=kn_headers,
+    ).json()
+    assert any(t["id"] == kn_task_id for t in tomorrow_tasks)
+
+    # Lượt chat thứ 2: kiểm tra bộ nhớ cá nhân hóa đã tự động được bơm vào live_context của riêng Khánh Ngọc
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 930002,
+            "message": {
+                "message_id": 32,
+                "chat": {"id": int(kn_chat_id)},
+                "text": "Nay xếp lịch học sáng giúp mình nhé",
+            },
+        },
+    )
+    assert len(captured_contexts) == 2
+    assert "Sinh viên Kinh tế, buổi tối đi làm part-time" in captured_contexts[1]
+
+    # Hoàn tác thao tác dời lịch ở tin nhắn đầu -> việc quay về hôm nay
+    undo_cb = sent_messages[0]["markup"]["inline_keyboard"][0][0]["callback_data"]
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 930003,
+            "callback_query": {
+                "id": "cq_resched_undo",
+                "data": undo_cb,
+                "message": {"message_id": 33, "chat": {"id": int(kn_chat_id)}},
+            },
+        },
+    )
+    today_tasks_restored = client.get(
+        f"/api/focus/matrix?date={today.isoformat()}",
+        headers=kn_headers,
+    ).json()
+    assert any(t["id"] == kn_task_id for t in today_tasks_restored)
+
+    # 3. Kiểm tra call_gemini_telegram_agent thật lọc bỏ part thought của Gemini 2.5 Flash
+    monkeypatch.undo()
+    monkeypatch.setenv("GEMINI_API_KEY", "test_dummy_gemini_key")
+    mock_http_resp = MagicMock()
+    mock_http_resp.status_code = 200
+    mock_http_resp.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "Internal reasoning thoughts that are not JSON..."},
+                        {"text": '{"reply": "Hello Luân nha! Đang thức khuya thế?", "personal_memory_to_save": "", "actions": []}'},
+                    ]
+                }
+            }
+        ]
+    }
+    monkeypatch.setattr("app.services.telegram_ai_service.requests.post", lambda *a, **kw: mock_http_resp)
+    parsed_thought_safe = ai_svc.call_gemini_telegram_agent("Luân", "hello", [], "ctx")
+    assert parsed_thought_safe is not None
+    assert parsed_thought_safe["reply"] == "Hello Luân nha! Đang thức khuya thế?"
+
+

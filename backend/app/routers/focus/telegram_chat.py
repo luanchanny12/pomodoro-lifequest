@@ -50,11 +50,11 @@ MAIN_REPLY_KEYBOARD: Dict[str, Any] = {
 }
 
 BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
-    {"command": "lich", "description": "📅 Xem lịch học Phenikaa, ca chạy & việc hôm nay"},
-    {"command": "tuan", "description": "🗓️ Xem thời khóa biểu Phenikaa & ca chạy cả tuần"},
+    {"command": "lich", "description": "📅 Xem lịch học, ca làm & việc hôm nay"},
+    {"command": "tuan", "description": "🗓️ Xem thời khóa biểu & lịch trình cả tuần"},
     {"command": "viec", "description": "✅ Xem & tick nhanh công việc cần làm hôm nay"},
     {"command": "hu", "description": "🏺 Xem số dư các Hũ tài chính & Mục tiêu con"},
-    {"command": "cachay", "description": "🛵 Xem lịch các ca chạy mục tiêu sắp tới"},
+    {"command": "cachay", "description": "🛵 Xem lịch các ca chạy / ca làm mục tiêu"},
     {"command": "thuchi", "description": "💸 Xem tổng kết thu - chi trong ngày hôm nay"},
     {"command": "clear", "description": "🧹 Xóa lịch sử trò chuyện cũ để đổi chủ đề AI"},
     {"command": "help", "description": "📋 Mở bảng nút bấm & hướng dẫn nhanh"},
@@ -748,15 +748,14 @@ def process_telegram_update_payload(
         # Lệnh /start, /help hoặc bấm nút "📋 Menu trợ giúp"
         if text_lower in ["/start", "/help", "tro giup", "menu", "📋 menu trợ giúp"]:
             help_msg = (
-                f"👋 <b>Chào {friendly_name}! Tui là người bạn đồng hành AI của {friendly_name} đây!</b>\n\n"
-                f"👇 <b>{friendly_name} chỉ việc chạm vào các nút bấm sẵn bên dưới</b> để xem nhanh dữ liệu thật 100% (không cần gõ tay):\n"
-                f"• <b>📅 Lịch hôm nay</b> / <b>🗓️ Lịch cả tuần</b> (Thời khóa biểu Phenikaa & ca chạy thật)\n"
-                f"• <b>✅ Việc cần làm</b> (Có nút tick hoàn thành ngay trên Telegram)\n"
-                f"• <b>🏺 Hũ tài chính</b> / <b>🛵 Ca chạy mục tiêu</b> / <b>💸 Thu chi hôm nay</b>\n\n"
-                f"💬 <b>Hoặc nhắn tâm sự tự nhiên với tui như bạn thân:</b>\n"
-                f"• <i>\"Đi học về mệt ghé làm bát phở 45k\"</i>\n"
-                f"• <i>\"Tối nay nhắc tui làm ngữ pháp A1 nhé\"</i>\n"
-                f"• <i>\"Giải thích dễ hiểu giúp tui thuật toán K-Means với\"</i>"
+                f"👋 <b>Chào {friendly_name}! Tui là người bạn đồng hành AI cá nhân của {friendly_name} đây!</b>\n\n"
+                f"💬 <b>Cứ nhắn tâm sự, than vãn hoặc hỏi tự do y như chat với Gemini / ChatGPT:</b>\n"
+                f"• <i>\"Nay mệt rã rời chả muốn học, gỡ lịch giúp tui với...\"</i>\n"
+                f"• <i>\"Nay tui tiêu 100k uống nước 50k cho hộp cóc\"</i>\n"
+                f"• <i>\"Tối nay nhắc tui ôn bài, còn việc nặng dời sang mai nhé\"</i>\n\n"
+                f"👇 <b>Hoặc chạm 1 phát vào các nút bên dưới để xem hồ sơ thật 100% của {friendly_name}:</b>\n"
+                f"• <b>📅 Lịch hôm nay</b> / <b>🗓️ Lịch cả tuần</b> / <b>✅ Việc cần làm</b>\n"
+                f"• <b>🏺 Hũ tài chính</b> / <b>🛵 Ca chạy mục tiêu</b> / <b>💸 Thu chi hôm nay</b>"
             )
             send_telegram_interactive_msg(token, chat_id, help_msg, reply_markup=MAIN_REPLY_KEYBOARD)
             return {"ok": True}
@@ -936,7 +935,7 @@ def _dispatch_quick_view_command(
 
         lines = [f"📅 <b>LỊCH THỰC TẾ HÔM NAY ({day_names.get(weekday_vn, '')} - {today.strftime('%d/%m/%Y')}):</b>\n"]
         if classes:
-            sc_name = getattr(classes[0], "school_name", None) or "Đại học Phenikaa"
+            sc_name = getattr(classes[0], "school_name", None) or "Trường học"
             lines.append(f"🎓 <b>Lịch học ({sc_name}):</b>")
             for c in classes:
                 att = att_map.get(c.id)
@@ -944,9 +943,8 @@ def _dispatch_quick_view_command(
                 eff_room = (att.override_room if att and att.override_room else c.room) or "Chưa rõ"
                 eff_time = (att.override_time if att and att.override_time else f"{c.start_time} - {c.end_time}")
                 lines.append(f"  {badge} <b>{eff_time}</b>: {c.course_name} (Phòng: <code>{eff_room}</code>)")
-        else:
-            lines.append("🎓 <b>Lịch học trường:</b> Hôm nay không có tiết học nào.")
-            # Tìm buổi học thực tế gần nhất tiếp theo trong 7 ngày tới
+        elif raw_classes:
+            lines.append("🎓 <b>Lịch học trường:</b> Hôm nay trống tiết học.")
             for offset in range(1, 8):
                 cand_d = today + datetime.timedelta(days=offset)
                 cand_cls = [
@@ -961,6 +959,8 @@ def _dispatch_quick_view_command(
                         f"   ↳ <i>Buổi học gần nhất tiếp theo:</i> <b>{c_dow} ({cand_d.strftime('%d/%m')})</b> • {c0.start_time}-{c0.end_time} — {c0.course_name} (Phòng {c0.room or 'N/A'})"
                     )
                     break
+        else:
+            lines.append("🎓 <b>Lịch học trường:</b> Tài khoản chưa đăng ký thời khóa biểu trường học.")
 
         today_gig_shifts = db.query(GigShiftPlan).filter(
             GigShiftPlan.user_id == user_id if user_id else GigShiftPlan.user_id.is_(None),
@@ -1015,7 +1015,8 @@ def _dispatch_quick_view_command(
             GigShiftPlan.status != "skipped",
         ).order_by(GigShiftPlan.shift_date.asc(), GigShiftPlan.start_time.asc()).all()
 
-        lines = [f"🗓️ <b>LỊCH HỌC PHENIKAA & CA CHẠY CẢ TUẦN ({monday.strftime('%d/%m')} - {sunday.strftime('%d/%m')}):</b>"]
+        sc_label = (getattr(raw_classes[0], "school_name", None) or "TRƯỜNG HỌC").upper() if raw_classes else "CÁ NHÂN"
+        lines = [f"🗓️ <b>LỊCH TRÌNH {sc_label} & CA LÀM CẢ TUẦN ({monday.strftime('%d/%m')} - {sunday.strftime('%d/%m')}):</b>"]
         has_any = False
         for i in range(7):
             d = monday + datetime.timedelta(days=i)
@@ -1150,7 +1151,37 @@ def get_telegram_webhook_info_raw(token: str) -> Dict[str, Any]:
         return json.loads(response.read().decode("utf-8"))
 
 
-def register_telegram_webhook_for_token(token: str, public_url: Optional[str] = None) -> Dict[str, Any]:
+def delete_telegram_webhook_for_token(token: str, drop_pending: bool = False) -> Dict[str, Any]:
+    """Gỡ Webhook (khi Cloud đang ở bản build cũ chưa có AI) để chuyển sang chế độ Polling trực tiếp."""
+    clean_token = token.strip()
+    drop_str = "true" if drop_pending else "false"
+    api_url = f"https://api.telegram.org/bot{clean_token}/deleteWebhook?drop_pending_updates={drop_str}"
+    req = urllib.request.Request(api_url)
+    with urllib.request.urlopen(req, timeout=8) as response:
+        res = json.loads(response.read().decode("utf-8"))
+        _webhook_active_cache[clean_token] = (time.time(), False)
+        return res
+
+
+def is_remote_ai_backend_ready(base_url: str) -> bool:
+    """Kiểm tra server Cloud đích đã được deploy code AI mới chưa (tránh trỏ Webhook vào bản cũ tháng 11)."""
+    probe_url = f"{base_url.rstrip('/')}/api/notifications/telegram-webhook-status"
+    try:
+        req = urllib.request.Request(probe_url)
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return isinstance(data, dict) and "webhook_active" in data
+    except Exception:
+        return False
+
+
+def register_telegram_webhook_for_token(
+    token: str,
+    public_url: Optional[str] = None,
+    require_remote_ai_ready: bool = True,
+) -> Dict[str, Any]:
     clean_token = token.strip()
     resolved_base = (
         (public_url or "").strip()
@@ -1158,6 +1189,21 @@ def register_telegram_webhook_for_token(token: str, public_url: Optional[str] = 
         or (os.getenv("BACKEND_PUBLIC_URL") or "").strip()
         or DEFAULT_CLOUD_BACKEND_URL
     ).rstrip("/")
+
+    register_telegram_bot_commands(clean_token)
+
+    if require_remote_ai_ready and not os.getenv("TESTING") and not os.getenv("RENDER"):
+        if not is_remote_ai_backend_ready(resolved_base):
+            delete_telegram_webhook_for_token(clean_token, drop_pending=False)
+            return {
+                "status": "local_polling_fallback",
+                "webhook_url": "",
+                "detail": (
+                    f"Server Cloud ({resolved_base}) hiện chưa cập nhật bản build AI mới, "
+                    "hệ thống đã tự gỡ Webhook cũ để chạy trực tiếp Gemini 2.5 Flash từ máy của bạn!"
+                ),
+            }
+
     webhook_url = f"{resolved_base}/api/notifications/telegram-webhook"
     params = urllib.parse.urlencode({
         "url": webhook_url,
@@ -1168,7 +1214,6 @@ def register_telegram_webhook_for_token(token: str, public_url: Optional[str] = 
     with urllib.request.urlopen(req, timeout=10) as response:
         res_data = json.loads(response.read().decode("utf-8"))
         _webhook_active_cache[clean_token] = (time.time(), bool(res_data.get("ok")))
-        register_telegram_bot_commands(clean_token)
         return {
             "status": "success" if res_data.get("ok") else "error",
             "webhook_url": webhook_url,
@@ -1230,6 +1275,12 @@ def poll_telegram_updates_if_no_webhook(db: Session) -> None:
                 info = get_telegram_webhook_info_raw(tok)
                 wh_url = (info.get("result") or {}).get("url") or ""
                 has_wh = bool(wh_url)
+                if has_wh and "/api/notifications/telegram-webhook" in wh_url:
+                    remote_base = wh_url.split("/api/notifications/telegram-webhook")[0]
+                    if not is_remote_ai_backend_ready(remote_base):
+                        # Tự động ngắt Webhook cũ tháng 11 trên Render để chạy Gemini AI mới ngay lập tức
+                        delete_telegram_webhook_for_token(tok, drop_pending=False)
+                        has_wh = False
                 _webhook_active_cache[tok] = (now_ts, has_wh)
             except Exception:
                 continue

@@ -481,6 +481,7 @@ class NotificationSetting(Base):
     last_school_daily_sent_date = Column(String, nullable=True)
     telegram_pre_class_enabled = Column(Boolean, default=True)
     pre_class_reminder_minutes = Column(Integer, default=60)
+    ai_persona_memory = Column(Text, nullable=True)  # Ghi nhớ cá nhân hóa riêng của từng user từ các cuộc tâm sự
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

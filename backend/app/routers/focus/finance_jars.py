@@ -2056,42 +2056,21 @@ def get_school_schedules(
             SchoolClassSchedule.start_time.asc()
         ).all()
 
-        # Tự động khởi tạo thời khóa biểu chuẩn Phenikaa nếu người dùng chưa có
-        if not classes:
-            trigger_phenikaa_sync(db, user_id=user_id, force=True)
-            query = db.query(SchoolClassSchedule).filter(SchoolClassSchedule.is_active == True)
-            if user_id:
-                query = query.filter(SchoolClassSchedule.user_id == user_id)
-            else:
-                query = query.filter(SchoolClassSchedule.user_id.is_(None))
-            classes = query.order_by(
-                SchoolClassSchedule.day_of_week.asc(),
-                SchoolClassSchedule.start_time.asc()
-            ).all()
+        # Chỉ tự động đồng bộ thời khóa biểu Phenikaa cho tài khoản đã bật auto_sync_enabled (tránh áp đặt sang tài khoản khác)
+        if not classes and user_id:
+            from app.services.phenikaa_sync import get_or_create_sync_setting
+            sync_st = get_or_create_sync_setting(db, user_id)
+            if sync_st and sync_st.auto_sync_enabled:
+                trigger_phenikaa_sync(db, user_id=user_id, force=True)
+                classes = query.order_by(
+                    SchoolClassSchedule.day_of_week.asc(),
+                    SchoolClassSchedule.start_time.asc()
+                ).all()
 
-        if classes:
-            return [_format_school_schedule_response(c) for c in classes]
+        return [_format_school_schedule_response(c) for c in classes]
     except Exception as e:
-        logger.warning(f"Error querying school schedule: {e}, falling back to default Phenikaa courses")
-
-    # Fallback to official Phenikaa K17 schedule if DB has error or is empty
-    return [
-        SchoolScheduleItemResponse(
-            id=100 + idx,
-            school_name="Đại học Phenikaa",
-            course_code=c.get("course_code"),
-            course_name=c.get("course_name"),
-            day_of_week=c.get("day_of_week"),
-            day_name=DAY_NAME_MAP.get(c.get("day_of_week"), f"Thứ {c.get('day_of_week')}"),
-            start_time=c.get("start_time"),
-            end_time=c.get("end_time"),
-            room=c.get("room"),
-            lecturer=c.get("lecturer"),
-            semester=c.get("semester", "Học kỳ 2 (2026-2027)"),
-            is_active=True,
-        )
-        for idx, c in enumerate(DEFAULT_PHENIKAA_COURSES, start=1)
-    ]
+        logger.warning(f"Error querying school schedule: {e}")
+        return []
 
 
 @router.post("/school-schedule", response_model=SchoolScheduleItemResponse)

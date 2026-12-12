@@ -282,5 +282,9 @@ def root():
 
 @app.get("/api/health")
 def health():
-    """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ."""
-    return {"status": "ok", "version": "3.2.0-k17-auto-seed"}
+    """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ & phiên bản AI."""
+    return {
+        "status": "ok",
+        "version": "3.4.0-personalized-ai-companion",
+        "ai_ready": bool((os.getenv("GEMINI_API_KEY") or "").strip()),
+    }

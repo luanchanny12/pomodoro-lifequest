@@ -15,12 +15,14 @@ from app.models import (
     FinancialJar,
     GigShiftPlan,
     JarTransaction,
+    NotificationSetting,
     Player,
     SchoolClassAttendance,
     SchoolClassSchedule,
     StudyGoal,
     StudySessionLog,
     TelegramChatMessage,
+    TetEarningPlan,
 )
 from app.models_auth import User
 from app.routers.focus.common import (
@@ -61,7 +63,7 @@ HONORIFIC_NOISE = {
 def resolve_friendly_first_name(user: Optional[User]) -> str:
     """
     Trích xuất tên gọi thân mật của người dùng để Bot xưng 'tui - <Tên>'.
-    VD: 'luân đẹp trai' / 'luanchanny1211' -> 'Luân'; 'Nguyễn Minh Anh' -> 'Minh Anh'.
+    VD: 'luân đẹp trai' / 'luanchanny1211' -> 'Luân'; 'khánh ngọc' -> 'Khánh Ngọc'; 'Nguyễn Hoàng Minh' -> 'Hoàng Minh'.
     """
     if not user:
         return "bạn"
@@ -69,11 +71,10 @@ def resolve_friendly_first_name(user: Optional[User]) -> str:
     uname = (user.username or "").strip().lower()
     dname = (user.display_name or "").strip()
 
-    if "luanchanny" in uname or "luân" in dname.lower():
+    if "luanchanny" in uname or dname.lower() in ("luân", "luân đẹp trai", "luan dep trai"):
         return "Luân"
 
     if dname:
-        # Bỏ phần trong ngoặc đơn và ký tự đặc biệt
         cleaned = re.sub(r"\([^)]*\)", " ", dname)
         cleaned = re.sub(r"[^\w\sÀ-ỹ]", " ", cleaned)
         words = [w for w in cleaned.split() if w and not w.isdigit()]
@@ -122,9 +123,7 @@ def format_ai_text_for_telegram_html(raw_text: str) -> str:
 
     escaped = re.sub(r"`([^`\n]+)`", _stash_code, escaped)
 
-    # Chuyển **bold** -> <b>bold</b>
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
-    # Chuyển đầu dòng markdown "* " sang "• " cho dễ đọc trên điện thoại
     escaped = re.sub(r"(?m)^\s*\*\s+", "• ", escaped)
 
     for idx, val in enumerate(inline_codes):
@@ -193,8 +192,36 @@ def _get_classes_for_date(
     return lines
 
 
-def build_user_live_context(db: Session, user: Optional[User]) -> str:
-    """Tổng hợp dữ liệu sống (lịch học, ma trận 4 ô, deadline, hũ tiền, ca chạy) cho AI."""
+def save_user_personal_memory(db: Session, user_id: Optional[int], new_fact: str) -> Optional[str]:
+    """Lưu thêm một ghi nhớ cá nhân hóa (thói quen, giờ rảnh, mục tiêu, hoàn cảnh riêng) cho đúng user_id."""
+    if not user_id or not new_fact or not new_fact.strip():
+        return None
+    clean_fact = re.sub(r"\s+", " ", new_fact.strip())[:180]
+    setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == user_id).first()
+    if not setting:
+        return None
+
+    existing_raw = (getattr(setting, "ai_persona_memory", None) or "").strip()
+    bullets = [line.lstrip("-• ").strip() for line in existing_raw.splitlines() if line.strip()]
+    lower_set = {b.lower() for b in bullets}
+    if clean_fact.lower() not in lower_set:
+        bullets.append(clean_fact)
+    # Giữ tối đa 12 ghi nhớ mới nhất để prompt luôn gọn & sắc bén
+    bullets = bullets[-12:]
+    setting.ai_persona_memory = "\n".join(f"- {b}" for b in bullets)
+    db.commit()
+    return clean_fact
+
+
+def build_user_live_context(
+    db: Session,
+    user: Optional[User],
+    setting: Optional[NotificationSetting] = None,
+) -> str:
+    """
+    Đóng gói Hồ sơ Cá nhân hóa THẬT 100% của riêng tài khoản `user.id`.
+    Tuyệt đối không trộn dữ liệu hay nhãn của tài khoản khác. Mục nào trống phải ghi rõ là TRỐNG.
+    """
     now = vn_now()
     today = now.date()
     tomorrow = today + datetime.timedelta(days=1)
@@ -205,7 +232,7 @@ def build_user_live_context(db: Session, user: Optional[User]) -> str:
     dow_tomorrow = DAY_NAMES_VN.get(tomorrow.weekday() + 2, "Ngày mai")
 
     sections: List[str] = [
-        f"- Tên người dùng: {friendly_name}",
+        f"- Tên người dùng đang trò chuyện: {friendly_name} (user_id={uid})",
         f"- Thời điểm hiện tại (GMT+7): {now.strftime('%H:%M')} {dow_today}, ngày {today.strftime('%Y-%m-%d')} ({today.strftime('%d/%m/%Y')})",
         f"- Ngày mai là: {dow_tomorrow}, ngày {tomorrow.strftime('%Y-%m-%d')}",
     ]
@@ -213,61 +240,85 @@ def build_user_live_context(db: Session, user: Optional[User]) -> str:
     if not uid:
         return "\n".join(sections)
 
-    # 1. Lịch học trường Phenikaa hôm nay & ngày mai
+    if setting is None:
+        setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == uid).first()
+
+    # 0. Trí nhớ cá nhân hóa đã học từ các cuộc tâm sự trước
+    persona_mem = (getattr(setting, "ai_persona_memory", None) or "").strip() if setting else ""
+    if persona_mem:
+        sections.append(f"\n[GHI NHỚ THÓI QUEN & HOÀN CẢNH CÁ NHÂN CỦA {friendly_name.upper()}]:\n{persona_mem}")
+
+    # 1. Thời khóa biểu trường học thực tế của riêng tài khoản này
     schedules = (
         db.query(SchoolClassSchedule)
         .filter(SchoolClassSchedule.user_id == uid, SchoolClassSchedule.is_active == True)
-        .order_by(SchoolClassSchedule.start_time.asc())
+        .order_by(SchoolClassSchedule.day_of_week.asc(), SchoolClassSchedule.start_time.asc())
         .all()
     )
-    today_cls = _get_classes_for_date(db, uid, today, schedules)
-    tomorrow_cls = _get_classes_for_date(db, uid, tomorrow, schedules)
-    sections.append(
-        "\n[LỊCH HỌC ĐẠI HỌC PHENIKAA HÔM NAY]:\n"
-        + ("\n".join(today_cls) if today_cls else "- Hôm nay không có lịch học trên trường.")
-    )
-    sections.append(
-        "\n[LỊCH HỌC NGÀY MAI]:\n"
-        + ("\n".join(tomorrow_cls) if tomorrow_cls else "- Ngày mai không có lịch học trên trường.")
-    )
     if schedules:
+        school_names = sorted({(sc.school_name or "Trường học").strip() for sc in schedules if sc.course_name})
+        school_label = ", ".join(school_names) if school_names else "Trường học"
+        today_cls = _get_classes_for_date(db, uid, today, schedules)
+        tomorrow_cls = _get_classes_for_date(db, uid, tomorrow, schedules)
+        sections.append(
+            f"\n[LỊCH HỌC TẠI {school_label.upper()} - HÔM NAY ({today.isoformat()})]:\n"
+            + ("\n".join(today_cls) if today_cls else "- Hôm nay trống lịch học trên trường.")
+        )
+        sections.append(
+            f"\n[LỊCH HỌC NGÀY MAI ({tomorrow.isoformat()})]:\n"
+            + ("\n".join(tomorrow_cls) if tomorrow_cls else "- Ngày mai trống lịch học trên trường.")
+        )
         week_lines = [
             f"- {DAY_NAMES_VN.get(sc.day_of_week, f'Thứ {sc.day_of_week}')}: {sc.start_time}-{sc.end_time} | {sc.course_name} | Phòng {sc.room or 'Chưa rõ'}"
-            for sc in sorted(schedules, key=lambda x: (x.day_of_week, x.start_time))
+            for sc in schedules
         ]
-        sections.append("\n[THỜI KHÓA BIỂU PHENIKAA CẢ TUẦN]:\n" + "\n".join(week_lines))
+        sections.append(f"\n[THỜI KHÓA BIỂU CẢ TUẦN CỦA {friendly_name.upper()}]:\n" + "\n".join(week_lines))
+    else:
+        sections.append(
+            "\n[THỜI KHÓA BIỂU TRƯỜNG HỌC]:\n"
+            "- Tài khoản này CHƯA CÓ lịch học trường nào. (CẤM tự bịa môn học hoặc gọi người dùng là sinh viên Phenikaa trừ khi họ tự nói)."
+        )
 
-    # 2. Công việc Ma trận 4 Ô hôm nay & Deadline sắp tới
+    # 2. Công việc Ma trận 4 Ô hôm nay, Việc tồn đọng gần đây & Mục tiêu lớn riêng
     today_tasks = (
         db.query(DailyMatrixTask)
         .filter(DailyMatrixTask.user_id == uid, DailyMatrixTask.date == today)
         .order_by(DailyMatrixTask.quadrant.asc(), DailyMatrixTask.id.asc())
         .all()
     )
-    if today_tasks:
+    active_q1 = get_active_deduped_q1_tasks(db, uid, min_date=today - datetime.timedelta(days=3))
+    today_ids = {t.id for t in today_tasks}
+    carryover_q1 = [t for t in active_q1 if t.id not in today_ids]
+
+    if today_tasks or carryover_q1:
         t_lines = [
-            f"- [Ô {t.quadrant}] {'✅ Đã xong' if t.is_completed else '⏳ Chưa xong'}: {t.title}"
+            f"- [Hôm nay - Ô {t.quadrant}] {'✅ Đã xong' if t.is_completed else '⏳ Chưa xong'}: {t.title}"
             for t in today_tasks[:12]
         ]
-        sections.append("\n[CÔNG VIỆC HÔM NAY]:\n" + "\n".join(t_lines))
+        for ct in carryover_q1[:6]:
+            t_lines.append(f"- [Tồn từ {ct.date.strftime('%d/%m')} - Ô 1] ⏳ Chưa xong: {ct.title}")
+        sections.append("\n[CÔNG VIỆC CÁ NHÂN HIỆN TẠI]:\n" + "\n".join(t_lines))
     else:
-        sections.append("\n[CÔNG VIỆC HÔM NAY]:\n- Chưa có công việc nào trong Ma trận hôm nay.")
+        sections.append("\n[CÔNG VIỆC CÁ NHÂN HIỆN TẠI]:\n- Hiện không có công việc nào đang chờ trong Ma trận hôm nay.")
 
-    active_q1 = get_active_deduped_q1_tasks(db, uid, min_date=today - datetime.timedelta(days=3))
     goals = (
         db.query(StudyGoal)
         .filter(StudyGoal.user_id == uid, StudyGoal.is_completed == False)
         .order_by(StudyGoal.id.asc())
         .all()
     )
-    if goals or active_q1:
+    if goals:
         g_lines = []
-        for g in goals[:8]:
-            d_part = f" (Hạn: {g.target_date.isoformat()})" if g.target_date else ""
-            g_lines.append(f"- Mục tiêu: {g.title} — {round(g.current_hours or 0, 1)}h/{round(g.target_hours or 0, 1)}h{d_part}")
-        sections.append("\n[MỤC TIÊU LỚN ĐANG THEO ĐUỔI]:\n" + ("\n".join(g_lines) if g_lines else "- Không có"))
+        for g in goals[:10]:
+            d_part = f" | Hạn chót: {g.target_date.isoformat()}" if g.target_date else ""
+            g_lines.append(
+                f"- {g.title}: đã tích lũy {round(float(g.current_hours or 0), 1)}h / {round(float(g.target_hours or 0), 1)}h{d_part}"
+            )
+        sections.append(f"\n[MỤC TIÊU LỚN ĐANG THEO ĐUỔI CỦA {friendly_name.upper()}]:\n" + "\n".join(g_lines))
+    else:
+        sections.append("\n[MỤC TIÊU LỚN ĐANG THEO ĐUỔI]:\n- Tài khoản chưa tạo mục tiêu lớn nào.")
 
-    # 3. Hũ tài chính, Thu/Chi hôm nay & Lịch ca chạy mục tiêu 7 ngày tới
+    # 3. Hũ tài chính, Mục tiêu con, Thu/Chi hôm nay & Kế hoạch tài chính cá nhân
     jars = (
         db.query(FinancialJar)
         .options(joinedload(FinancialJar.sub_goals))
@@ -275,18 +326,30 @@ def build_user_live_context(db: Session, user: Optional[User]) -> str:
         .order_by(FinancialJar.id.asc())
         .all()
     )
+    plan = db.query(TetEarningPlan).filter(TetEarningPlan.user_id == uid).first()
     if jars:
         j_lines = []
+        if plan and plan.plan_name:
+            skill_focus = f" | Kỹ năng trọng tâm: {plan.primary_skill_focus}" if plan.primary_skill_focus else ""
+            j_lines.append(f"- Kế hoạch tài chính: {plan.plan_name}{skill_focus}")
         for j in jars:
             sub_saved = sum(float(sg.saved_amount or 0) for sg in (j.sub_goals or []))
-            eff_bal = max(0.0, float(j.current_balance or 0)) + sub_saved if j.jar_type != "LIVING" else float(j.current_balance or 0)
+            eff_bal = (
+                max(0.0, float(j.current_balance or 0)) + sub_saved
+                if j.jar_type != "LIVING"
+                else float(j.current_balance or 0)
+            )
             j_lines.append(
                 f"- {j.icon or '🏺'} {j.name} ({j.jar_type}): hiện có {int(eff_bal):,}đ / mục tiêu {int(j.target_amount or 0):,}đ"
             )
-            for sg in (j.sub_goals or [])[:4]:
-                st = "✅" if sg.is_completed else "⏳"
-                j_lines.append(f"   • Mục tiêu con {st} {sg.title}: {int(sg.saved_amount or 0):,}đ / {int(sg.target_amount or 0):,}đ")
-        sections.append("\n[TÀI CHÍNH & CÁC HŨ HIỆN TẠI]:\n" + "\n".join(j_lines))
+            for sg in (j.sub_goals or [])[:6]:
+                st = "✅ Đã xong" if sg.is_completed else "⏳ Đang góp"
+                j_lines.append(
+                    f"   • Mục tiêu con [{st}] {sg.title}: {int(sg.saved_amount or 0):,}đ / {int(sg.target_amount or 0):,}đ"
+                )
+        sections.append("\n[TÀI CHÍNH & CÁC HŨ CỦA TÀI KHOẢN]:\n" + "\n".join(j_lines))
+    else:
+        sections.append("\n[TÀI CHÍNH & CÁC HŨ CỦA TÀI KHOẢN]:\n- Tài khoản chưa khởi tạo hũ tài chính nào.")
 
     start_today_dt = datetime.datetime.combine(today, datetime.time.min)
     today_txs = (
@@ -301,14 +364,15 @@ def build_user_live_context(db: Session, user: Optional[User]) -> str:
             f"- {'+' if tx.amount >= 0 else ''}{int(tx.amount):,}đ: {tx.description or tx.category}"
             for tx in today_txs
         ]
-        sections.append("\n[THU CHI TRONG HÔM NAY]:\n" + "\n".join(tx_lines))
+        sections.append("\n[GIAO DỊCH THU CHI HÔM NAY]:\n" + "\n".join(tx_lines))
 
+    # 4. Lịch Ca chạy / Ca làm thêm mục tiêu
     shifts = (
         db.query(GigShiftPlan)
         .filter(
             GigShiftPlan.user_id == uid,
             GigShiftPlan.shift_date >= today,
-            GigShiftPlan.shift_date <= today + datetime.timedelta(days=7),
+            GigShiftPlan.shift_date <= today + datetime.timedelta(days=10),
             GigShiftPlan.status != "skipped",
         )
         .order_by(GigShiftPlan.shift_date.asc(), GigShiftPlan.start_time.asc())
@@ -316,21 +380,33 @@ def build_user_live_context(db: Session, user: Optional[User]) -> str:
     )
     if shifts:
         s_lines = [
-            f"- {sp.shift_date.isoformat()} ({sp.start_time}-{sp.end_time}): {sp.icon or '🛵'} {sp.title} | Chỉ tiêu: {int(sp.target_amount or 0):,}đ | Trạng thái: {sp.status}"
+            f"- {sp.shift_date.isoformat()} ({DAY_NAMES_VN.get(sp.shift_date.weekday() + 2, '')} • {sp.start_time}-{sp.end_time}): {sp.icon or '🛵'} {sp.title} | Chỉ tiêu: {int(sp.target_amount or 0):,}đ | Trạng thái: {sp.status}"
             for sp in shifts
         ]
-        sections.append("\n[LỊCH CA CHẠY MỤC TIÊU 7 NGÀY TỚI]:\n" + "\n".join(s_lines))
+        sections.append("\n[LỊCH CA CHẠY / CA LÀM THÊM ĐÃ LÊN]:\n" + "\n".join(s_lines))
+    elif plan and getattr(plan, "shift_enabled", False):
+        sections.append(
+            f"\n[CA LÀM VIỆC HẰNG NGÀY]: Đang bật {plan.shift_name} ({plan.daily_shift_start} - {plan.daily_shift_end})."
+        )
+    else:
+        sections.append(
+            "\n[LỊCH CA CHẠY / CA LÀM THÊM]:\n- Hiện KHÔNG có ca chạy/ca làm thêm nào được lên lịch. (Chỉ tư vấn lên ca chạy khi người dùng chủ động nhắc tới kiếm tiền/chạy ca)."
+        )
 
-    # 4. Giờ học hôm nay & Streak
-    today_sessions = (
+    # 5. Nhịp độ tập trung Pomodoro 7 ngày gần nhất & Streak
+    week_ago = today - datetime.timedelta(days=6)
+    recent_sessions = (
         db.query(StudySessionLog)
-        .filter(StudySessionLog.user_id == uid, StudySessionLog.session_date == today)
+        .filter(StudySessionLog.user_id == uid, StudySessionLog.session_date >= week_ago)
         .all()
     )
-    today_hours = round(sum(float(s.duration_hours or 0) for s in today_sessions), 2)
+    today_hours = round(sum(float(s.duration_hours or 0) for s in recent_sessions if s.session_date == today), 2)
+    week_hours = round(sum(float(s.duration_hours or 0) for s in recent_sessions), 2)
     player = db.query(Player).filter(Player.user_id == uid).first()
     streak = player.streak if player else 0
-    sections.append(f"\n[TIẾN ĐỘ HỌC HÔM NAY]: Đã tập trung {today_hours} giờ | Chuỗi Streak: {streak} ngày.")
+    sections.append(
+        f"\n[NHỊP ĐỘ TẬP TRUNG POMODORO]: Hôm nay: {today_hours} giờ | 7 ngày qua: {week_hours} giờ | Streak hiện tại: {streak} ngày."
+    )
 
     return "\n".join(sections)
 
@@ -340,7 +416,11 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
     "properties": {
         "reply": {
             "type": "string",
-            "description": "Câu trả lời tiếng Việt tự nhiên, thân thiện, xưng 'tui' và gọi đúng tên người dùng.",
+            "description": "Câu trả lời trò chuyện tiếng Việt tự nhiên như Gemini/ChatGPT, xưng 'tui' và gọi đúng tên người dùng.",
+        },
+        "personal_memory_to_save": {
+            "type": "string",
+            "description": "Chuỗi rỗng '' nếu không có gì mới; hoặc 1 câu ghi chú ngắn nếu người dùng vừa tiết lộ thói quen, sở thích, giờ rảnh, trường/nghề nghiệp hay hoàn cảnh riêng đáng nhớ lâu dài.",
         },
         "actions": {
             "type": "array",
@@ -356,6 +436,7 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
                         "enum": [
                             "NONE",
                             "ADD_TASK",
+                            "RESCHEDULE_TASK",
                             "COMPLETE_TASK",
                             "LOG_EXPENSE",
                             "LOG_INCOME",
@@ -383,7 +464,7 @@ def call_gemini_telegram_agent(
     history: List[Dict[str, str]],
     live_context: str,
 ) -> Optional[Dict[str, Any]]:
-    """Gọi Gemini 2.5 Flash trả về phản hồi tâm sự tự nhiên + danh sách action (EXECUTE / SUGGEST)."""
+    """Gọi Gemini 2.5 Flash với khả năng tâm sự tự nhiên, gỡ rối cá nhân hóa và bắt đa hành động."""
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     model_name = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
     if not api_key:
@@ -392,24 +473,29 @@ def call_gemini_telegram_agent(
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
 
     system_prompt = (
-        f"Bạn là người bạn đồng hành AI thân thiết của {friendly_name} trên Telegram (thuộc hệ thống LifeQuest).\n\n"
-        f"=== QUY TẮC XƯNG HÔ & TÍNH CÁCH (BẮT BUỘC) ===\n"
-        f"1. Luôn xưng là 'tui' và gọi người dùng là '{friendly_name}' (VD: 'Nghe vất vả thế {friendly_name}', 'Để tui xem lịch cho {friendly_name} nha'). Tuyệt đối KHÔNG xưng 'tôi - bạn' cứng nhắc.\n"
-        f"2. Trò chuyện tự nhiên, ấm áp, gần gũi như bạn thân: biết lắng nghe tâm sự, động viên tinh thần, tư vấn lịch học - lịch chạy xe hợp lý, và giải đáp kiến thức/bài tập/code cực dễ hiểu khi {friendly_name} hỏi.\n"
-        f"3. Ngắn gọn, súc tích (2-6 câu) dễ đọc trên điện thoại khi tâm sự hoặc báo cáo nhanh; khi {friendly_name} nhờ giảng bài, viết code hoặc lập kế hoạch thì trình bày rõ ràng, đầy đủ.\n"
-        f"4. TUYỆT ĐỐI CẤM TỰ BỊA đặt ra môn học, phòng học, khung giờ học (như 19:30-22:30), ca chạy hay số dư tiền không có trong mục DỮ LIỆU THỜI GIAN THỰC bên dưới! Hôm nào dữ liệu ghi không có lịch học hoặc chưa có ca chạy thì phải trả lời đúng sự thật là hôm đó trống lịch.\n\n"
-        f"=== QUY TẮC PHÁT HIỆN HÀNH ĐỘNG (EXECUTE vs SUGGEST) ===\n"
-        f"- Hầu hết các tin nhắn hỏi đáp, hỏi lịch học, hỏi số dư hũ, hỏi bài tập, tâm sự thông thường: để `actions` là mảng rỗng `[]`.\n"
-        f"- Chế độ `SUGGEST` (Tâm sự & Hỏi xác nhận khéo léo): Khi {friendly_name} đang kể chuyện/tâm sự mà nhắc thoáng qua việc vừa tiêu tiền, kiếm được tiền, hoặc định làm gì đó (VD: 'nay đi học mệt quá ghé ăn bát phở 45k', 'chiều nay chắc phải ngồi cày nốt bài python'). "
-        f"Hãy tâm sự đồng cảm trước, rồi hỏi khéo ở cuối câu (VD: 'À {friendly_name} vừa chi 45k ăn phở à, có muốn tui ghi khoản này vào Hũ Sinh Hoạt luôn không?') và thêm 1 phần tử vào `actions` với `mode: 'SUGGEST'`.\n"
-        f"- Chế độ `EXECUTE` (Thực hiện ngay): Khi {friendly_name} yêu cầu trực tiếp (VD: 'ghi cho tui 45k ăn phở', 'thêm việc tối nay ôn chương 2 vào ô 1', 'chủ nhật này lên ca chạy 10h-14h kiếm 400k đóng bóng đá', 'xong việc ngữ pháp a1 rồi nhé') "
-        f"HOẶC khi tin nhắn trước tui vừa hỏi xác nhận (`SUGGEST`) mà tin nhắn này {friendly_name} đáp đồng ý ('ừ', 'ok ghi đi', 'chuẩn rồi', 'chốt luôn'). Khi đó đặt `mode: 'EXECUTE'` và báo trong `reply` là tui đã ghi/thêm xong rồi (nhắc nhẹ có nút Hoàn tác bên dưới nếu cần sửa).\n"
-        f"- Định dạng số tiền `amount` là số nguyên VNĐ (VD: 45k -> 45000, 1tr2 -> 1200000, 3tr5 -> 3500000). Định dạng `date` là YYYY-MM-DD dựa theo ngày hiện tại bên dưới.\n\n"
-        f"=== DỮ LIỆU THỜI GIAN THỰC CỦA {friendly_name.upper()} ===\n{live_context}"
+        f"Bạn là người bạn tri kỷ AI thông minh, tinh tế và gần gũi của {friendly_name} trên Telegram (giống như đang chat trực tiếp với Gemini / ChatGPT phiên bản hiểu rõ cuộc sống của {friendly_name}).\n\n"
+        f"=== 1. PHONG CÁCH TRÒ CHUYỆN TỰ NHIÊN (QUAN TRỌNG NHẤT) ===\n"
+        f"- Luôn xưng 'tui' và gọi người dùng là '{friendly_name}'. Nói chuyện mềm mại, tự nhiên, có cảm xúc, đôi khi hóm hỉnh như hai người bạn thân nhắn tin với nhau — TUYỆT ĐỐI KHÔNG trả lời kiểu menu máy móc hay giọng robot khô khan.\n"
+        f"- Khi {friendly_name} chào ('hello', 'ê', 'alo') hoặc tám chuyện vu vơ: chào lại thật tự nhiên, hỏi thăm nhẹ nhàng đúng thời điểm trong ngày (VD khuya rồi thì hỏi sao chưa ngủ hay đang cày gì đó), KHÔNG tự dưng xổ ra cả đống số liệu nếu {friendly_name} chưa hỏi.\n"
+        f"- Khi {friendly_name} THAN VÃN / TÂM SỰ (mệt mỏi, chán học, áp lực bài vở, kẹt tiền, lười, mất phương hướng):\n"
+        f"   1) Đồng cảm và vỗ về cảm xúc thật chân thành trước (liên hệ khéo với dữ liệu thật nếu phù hợp, VD nay vừa học nhiều ca hoặc đang ôm nhiều việc).\n"
+        f"   2) Đưa ra CÁCH GIẢI QUYẾT THỰC TẾ, VỪA SỨC dựa đúng trên hồ sơ cá nhân của {friendly_name}: gợi ý nghỉ ngơi hợp lý, chia việc nặng thành bước khởi động siêu nhỏ 15-20 phút, hoặc đề xuất dời bớt việc sang ngày mai/khung giờ trống lịch của {friendly_name}.\n"
+        f"   3) Nếu giải pháp có kèm lên lịch mới (`ADD_TASK`), chia nhỏ thành 2-3 việc (`ADD_TASK` nhiều mục) hoặc dời việc đang quá tải sang ngày khác (`RESCHEDULE_TASK`), hãy đặt `mode: 'SUGGEST'` để {friendly_name} chỉ cần bấm 1 nút chốt lịch ngay bên dưới!\n\n"
+        f"=== 2. CÁ NHÂN HÓA 100% & CẤM BỊA DỮ LIỆU ===\n"
+        f"- Mọi lời khuyên về lịch trình, mục tiêu, học tập, tài chính PHẢI bám sát đúng dữ liệu thật của riêng tài khoản {friendly_name} ở phần HỒ SƠ THỰC TẾ bên dưới.\n"
+        f"- TUYỆT ĐỐI CẤM TỰ BỊA môn học, tên trường, phòng học, khung giờ, số dư tiền hay công việc không có trong hồ sơ! Nếu tài khoản chưa có lịch trường hoặc không có ca chạy, tuyệt đối không gán ghép chuyện đi học Phenikaa hay đi chạy xe cho họ.\n"
+        f"- Nếu {friendly_name} tiết lộ một thông tin/thói quen cá nhân mới đáng nhớ lâu dài (VD: 'tui chỉ học vào được tầm khuya', 'tui đang làm thêm ở quán cafe', 'tui là sinh viên NEU'), hãy ghi tóm tắt 1 câu ngắn vào `personal_memory_to_save`.\n\n"
+        f"=== 3. BẮT HÀNH ĐỘNG ĐƠN & ĐA TÁC VỤ TRONG 1 CÂU (`SUGGEST` vs `EXECUTE`) ===\n"
+        f"- Nếu 1 câu có NHIỀU khoản chi/thu hoặc NHIỀU việc (VD: 'nay tôi tiêu 100k uống nước 50k cho hộp cóc'), hãy tách đầy đủ thành NHIỀU phần tử trong `actions` (100000 'Uống nước' và 50000 'Hộp cóc').\n"
+        f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện/than vãn/chia sẻ tự nhiên ('nay tiêu 100k uống nước 50k hộp cóc', 'chắc phải dời bài python sang mai'): trò chuyện vui vẻ rồi hỏi khéo xem {friendly_name} có muốn tui ghi sổ / xếp lịch giúp luôn không.\n"
+        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} ra lệnh trực tiếp ('ghi luôn cho tui...', 'thêm lịch tối nay...', 'dời bài A sang ngày mai đi', 'xong việc B rồi') HOẶC khi {friendly_name} vừa nhắn 'ừ / ok / chốt đi' đồng ý với gợi ý ở tin nhắn ngay trước.\n"
+        f"- Với câu chat/hỏi bài/tâm sự không cần ghi dữ liệu, để `actions: []`.\n"
+        f"- Quy đổi tiền chuẩn VNĐ nguyên: 45k -> 45000, 100k -> 100000, 1tr5 -> 1500000. Ngày chuẩn `YYYY-MM-DD`.\n\n"
+        f"=== HỒ SƠ THỰC TẾ CỦA RIÊNG TÀI KHOẢN {friendly_name.upper()} ===\n{live_context}"
     )
 
     contents: List[Dict[str, Any]] = []
-    for h in history[-12:]:
+    for h in history[-14:]:
         role_gemini = "model" if h.get("role") == "assistant" else "user"
         contents.append({"role": role_gemini, "parts": [{"text": h.get("content", "")}]})
     contents.append({"role": "user", "parts": [{"text": user_message}]})
@@ -418,8 +504,8 @@ def call_gemini_telegram_agent(
         "contents": contents,
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "generationConfig": {
-            "temperature": 0.7,
-            "maxOutputTokens": 2048,
+            "temperature": 0.75,
+            "maxOutputTokens": 2500,
             "responseMimeType": "application/json",
             "responseSchema": TELEGRAM_AGENT_SCHEMA,
         },
@@ -437,7 +523,11 @@ def call_gemini_telegram_agent(
         parts = candidates[0].get("content", {}).get("parts") or []
         if not parts:
             return None
-        raw_json = parts[0].get("text", "")
+        # Bỏ qua phần thought nội bộ của Gemini 2.5 Flash nếu có
+        non_thought_texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+        raw_json = non_thought_texts[-1] if non_thought_texts else (parts[-1].get("text") or "")
+        if not raw_json:
+            return None
         parsed = json.loads(raw_json)
         if isinstance(parsed, dict) and "reply" in parsed:
             if not isinstance(parsed.get("actions"), list):
@@ -448,23 +538,41 @@ def call_gemini_telegram_agent(
     return None
 
 
-def _parse_money_from_text(text: str) -> Optional[Tuple[float, str]]:
-    """Nhận diện số tiền tiếng Việt như 45k, 1tr5, 250.000đ trong câu tâm sự khi fallback."""
-    low = text.lower()
-    m_tr = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:tr|triệu|trieu)\s*(\d{0,3})", low)
-    if m_tr:
-        base = float(m_tr.group(1).replace(",", ".")) * 1_000_000
-        sub = m_tr.group(2)
-        if sub:
-            base += int(sub) * (10 ** max(0, 6 - len(sub)))
-        return round(base, 0), m_tr.group(0)
+def _extract_all_money_clauses(text: str) -> List[Tuple[float, str]]:
+    """
+    Tách nhiều khoản tiền kèm mô tả ngắn trong cùng 1 câu nói tự nhiên khi fallback.
+    VD: 'nay tôi tiêu 100k uống nước 50k cho hộp cóc' -> [(100000, 'Uống nước'), (50000, 'Cho hộp cóc')]
+    """
+    pattern = re.compile(
+        r"(\d+(?:[.,]\d+)?)\s*(tr|triệu|trieu|k|nghìn|nghin)\s*(\d{0,3})",
+        re.IGNORECASE,
+    )
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return []
 
-    m_k = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:k|nghìn|nghin)\b", low)
-    if m_k:
-        val = float(m_k.group(1).replace(",", ".")) * 1_000
-        return round(val, 0), m_k.group(0)
+    results: List[Tuple[float, str]] = []
+    for idx, m in enumerate(matches):
+        num_val = float(m.group(1).replace(",", "."))
+        unit = m.group(2).lower()
+        sub = m.group(3)
+        if unit in ("tr", "triệu", "trieu"):
+            amt = num_val * 1_000_000
+            if sub:
+                amt += int(sub) * (10 ** max(0, 6 - len(sub)))
+        else:
+            amt = num_val * 1_000
+        amt = round(amt, 0)
 
-    return None
+        seg_start = m.end()
+        seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        desc = text[seg_start:seg_end].strip(" ,.;:-+vàvoi")
+        desc = re.sub(r"^(?:cho|mua|ăn|uống)\s+", lambda mt: mt.group(0), desc, flags=re.IGNORECASE).strip()
+        if not desc:
+            prefix = text[max(0, m.start() - 25):m.start()].strip(" ,.;:-")
+            desc = prefix or "Khoản ghi nhận"
+        results.append((amt, desc[:60].capitalize()))
+    return results
 
 
 def build_fallback_agent_response(
@@ -472,67 +580,85 @@ def build_fallback_agent_response(
     user_message: str,
     live_context: str,
 ) -> Dict[str, Any]:
-    """Fallback thông minh xưng 'tui - <Tên>' khi mất kết nối Gemini API hoặc hết quota tạm thời."""
+    """Fallback trò chuyện tự nhiên xưng 'tui - <Tên>' khi mất mạng tới Gemini API tạm thời."""
     low = user_message.lower().strip()
-    money_hit = _parse_money_from_text(user_message)
 
-    expense_clues = ("ăn", "uống", "phở", "bún", "cơm", "cafe", "cà phê", "trà sữa", "xăng", "mua", "tiêu", "chi", "hết", "tốn", "đóng tiền")
+    if low in ("hello", "hi", "chào", "chao", "ê", "alo", "hey", "hú"):
+        hour_now = vn_now().hour
+        time_vibe = (
+            "Thức khuya thế, đang trằn trọc chuyện gì hay cày bài đêm đó?"
+            if (hour_now >= 23 or hour_now < 5)
+            else "Nay ngày mới thế nào rồi, có chuyện gì vui hay đang ngợp việc gì không?"
+        )
+        return {
+            "reply": f"Hello {friendly_name} nha! 👋 Tui đây! {time_vibe} Cứ tâm sự hoặc quăng việc qua đây tui gỡ cùng cho 😄",
+            "actions": [],
+        }
+
+    clauses = _extract_all_money_clauses(user_message)
+    expense_clues = ("ăn", "uống", "phở", "bún", "cơm", "cafe", "cà phê", "trà", "nước", "cóc", "xăng", "mua", "tiêu", "chi", "hết", "tốn", "đóng")
     income_clues = ("chạy được", "kiếm được", "lương", "thưởng", "nhận được", "thu nhập")
 
-    if money_hit and any(w in low for w in expense_clues):
-        amt, raw_tok = money_hit
+    if clauses and any(w in low for w in expense_clues):
         direct_cmd = low.startswith(("ghi ", "trừ ", "nhập "))
         mode = "EXECUTE" if direct_cmd else "SUGGEST"
-        clean_title = user_message.strip()[:80]
-        if mode == "SUGGEST":
+        total_amt = sum(a for a, _ in clauses)
+        actions = [
+            {"mode": mode, "type": "LOG_EXPENSE", "title": d, "amount": a}
+            for a, d in clauses
+        ]
+        if len(clauses) > 1:
+            detail_str = " + ".join(f"{d} ({int(a):,}đ)" for a, d in clauses)
             reply = (
-                f"Nghe hợp lý đó {friendly_name}! À nãy {friendly_name} nhắc khoản chi **{int(amt):,}đ** ({clean_title}) đúng không, "
-                f"có muốn tui ghi trừ vào **Hũ Sinh Hoạt** giúp {friendly_name} luôn không nè?"
+                f"Ái chà combo {detail_str} tổng cộng **{int(total_amt):,}đ** nghe hợp lý phết đó {friendly_name} 😄 "
+                f"{friendly_name} có muốn tui ghi luôn cả {len(clauses)} khoản này vào **Hũ Sinh Hoạt** không?"
+                if mode == "SUGGEST"
+                else f"Okela {friendly_name}, tui ghi sổ cả {len(clauses)} khoản tổng **-{int(total_amt):,}đ** vào Hũ Sinh Hoạt cho {friendly_name} rồi nha!"
             )
         else:
-            reply = f"Okela {friendly_name}, tui ghi khoản chi **{int(amt):,}đ** vào Hũ Sinh Hoạt ngay cho {friendly_name} đây!"
-        return {
-            "reply": reply,
-            "actions": [
-                {
-                    "mode": mode,
-                    "type": "LOG_EXPENSE",
-                    "title": clean_title,
-                    "amount": amt,
-                }
-            ],
-        }
+            a0, d0 = clauses[0]
+            reply = (
+                f"Okela {friendly_name}! Nãy {friendly_name} chi **{int(a0):,}đ** ({d0}) đúng không, có muốn tui ghi trừ vào **Hũ Sinh Hoạt** luôn không nè?"
+                if mode == "SUGGEST"
+                else f"Xong liền {friendly_name} ơi, tui vừa ghi **-{int(a0):,}đ** ({d0}) vào Hũ Sinh Hoạt rồi nha!"
+            )
+        return {"reply": reply, "actions": actions}
 
-    if money_hit and any(w in low for w in income_clues):
-        amt, _ = money_hit
+    if clauses and any(w in low for w in income_clues):
+        total_amt = sum(a for a, _ in clauses)
+        actions = [
+            {"mode": "SUGGEST", "type": "LOG_INCOME", "title": d, "amount": a}
+            for a, d in clauses
+        ]
         return {
             "reply": (
-                f"Quá đỉnh luôn {friendly_name} ơi! {friendly_name} vừa kiếm được **+{int(amt):,}đ** à, "
-                f"có muốn tui ghi khoản thu nhập này vào sổ hôm nay luôn không?"
+                f"Quá ngon lành luôn {friendly_name} ơi! Vừa có thêm **+{int(total_amt):,}đ** đúng không, "
+                f"để tui ghi khoản thu này vào sổ hôm nay cho {friendly_name} nha?"
             ),
-            "actions": [
-                {
-                    "mode": "SUGGEST",
-                    "type": "LOG_INCOME",
-                    "title": user_message.strip()[:80],
-                    "amount": amt,
-                }
-            ],
+            "actions": actions,
         }
 
-    if any(k in low for k in ("lịch học", "môn gì", "học gì", "phòng nào", "tkb", "phenikaa")):
+    if any(w in low for w in ("mệt", "chán", "oải", "áp lực", "lười", "buồn", "ngợp", "stress")):
+        tomorrow_str = (vn_today() + datetime.timedelta(days=1)).isoformat()
         return {
             "reply": (
-                f"Đây nha {friendly_name}, để tui điểm nhanh lịch và tình hình hiện tại cho {friendly_name} dễ nắm:\n\n"
-                f"{live_context[:1200]}"
+                f"Nghe thương thế {friendly_name} ơi, có những hôm năng lượng tụt đáy thật sự mà, đừng tự ép mình quá nha 🫂 "
+                f"Giờ {friendly_name} cứ nghỉ ngơi uống miếng nước cho nhẹ đầu trước đã. Nếu đang vướng việc gì nặng quá thì kể tui nghe, "
+                f"tui chia nhỏ ra từng chặng 15-20 phút hoặc dời bớt sang ngày mai ({tomorrow_str}) cho {friendly_name} dễ thở hơn nhé!"
             ),
+            "actions": [],
+        }
+
+    if any(k in low for k in ("lịch", "môn gì", "học gì", "phòng nào", "tkb")):
+        return {
+            "reply": f"Để tui xem ngay hồ sơ lịch trình thật hiện tại của {friendly_name} nha:\n\n{live_context[:1300]}",
             "actions": [],
         }
 
     return {
         "reply": (
-            f"Tui vẫn đang nghe {friendly_name} đây! Hiện kết nối AI Gemini đang bận nhẹ vài giây nên tui trả lời chế độ nhanh nha. "
-            f"{friendly_name} có thể hỏi tui về lịch học Phenikaa, số dư hũ, hoặc nhắn khoản thu/chi để tui ghi sổ liền tay nhé!"
+            f"Tui đang nghe {friendly_name} đây! {friendly_name} cứ kể rõ hơn cho tui nghe đi — dù là chuyện học hành, "
+            f"muốn lên lại lịch cho đỡ ngợp hay cân đối chi tiêu, tui đều dựa đúng tình hình của {friendly_name} để gỡ cùng nè 😊"
         ),
         "actions": [],
     }
@@ -581,6 +707,7 @@ def execute_single_ai_action(
 
     uid = user.id if user else None
     today = vn_today()
+    tomorrow = today + datetime.timedelta(days=1)
     now = vn_now()
     raw_title = (action.get("title") or "").strip()
 
@@ -590,9 +717,15 @@ def execute_single_ai_action(
         quad = int(action.get("quadrant") or 1)
         if quad < 1 or quad > 4:
             quad = 1
+        time_hint = ""
+        if action.get("start_time"):
+            time_hint = f"Khung giờ dự kiến: {action.get('start_time')}" + (
+                f" - {action.get('end_time')}" if action.get("end_time") else ""
+            )
         new_task = DailyMatrixTask(
             user_id=uid,
             title=title[:250],
+            description=time_hint or None,
             date=t_date,
             quadrant=quad,
             is_completed=False,
@@ -606,7 +739,49 @@ def execute_single_ai_action(
             "status": "EXECUTED",
             "type": "ADD_TASK",
             "record_id": new_task.id,
-            "summary": f"Đã thêm việc Ô {quad} ({t_date.strftime('%d/%m')}): {new_task.title}",
+            "summary": f"Đã lên lịch việc Ô {quad} ({t_date.strftime('%d/%m')}): {new_task.title}",
+        }
+
+    if act_type == "RESCHEDULE_TASK":
+        if not raw_title:
+            return None
+        new_date = _parse_safe_iso_date(action.get("date"), tomorrow)
+        norm_target = _normalize_task_title(raw_title)
+        candidates = (
+            db.query(DailyMatrixTask)
+            .filter(
+                DailyMatrixTask.user_id == uid if uid else DailyMatrixTask.user_id.is_(None),
+                DailyMatrixTask.date >= today - datetime.timedelta(days=3),
+                DailyMatrixTask.is_completed == False,
+            )
+            .order_by(DailyMatrixTask.date.desc(), DailyMatrixTask.id.desc())
+            .all()
+        )
+        matched = None
+        for c in candidates:
+            norm_c = _normalize_task_title(c.title)
+            if norm_c and (norm_target in norm_c or norm_c in norm_target):
+                matched = c
+                break
+        if not matched:
+            return None
+
+        prev_date_iso = matched.date.isoformat() if matched.date else today.isoformat()
+        matched.date = new_date
+        matched.updated_at = datetime.datetime.utcnow()
+        # Xóa bản sao rollover chưa hoàn thành trùng ở ngày mới nếu có
+        for dup in candidates:
+            if dup.id != matched.id and dup.date == new_date and _normalize_task_title(dup.title) == _normalize_task_title(matched.title):
+                if "chuyển từ" in (dup.reflection_note or "").lower():
+                    db.delete(dup)
+        db.commit()
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "RESCHEDULE_TASK",
+            "record_id": matched.id,
+            "prev_date": prev_date_iso,
+            "summary": f"Đã dời '{matched.title}' sang ngày {new_date.strftime('%d/%m')}",
         }
 
     if act_type == "COMPLETE_TASK":
@@ -659,7 +834,7 @@ def execute_single_ai_action(
             user_id=uid,
             amount=-amt,
             transaction_type="EXPENSE",
-            category="an_uong" if any(w in desc.lower() for w in ("ăn", "phở", "bún", "cơm", "cafe", "trà")) else "khac",
+            category="an_uong" if any(w in desc.lower() for w in ("ăn", "uống", "nước", "cóc", "phở", "bún", "cơm", "cafe", "trà")) else "khac",
             description=desc,
             transaction_time=now,
         )
@@ -748,7 +923,7 @@ def undo_executed_ai_actions(
     user: Optional[User],
     executed_items: List[Dict[str, Any]],
 ) -> List[str]:
-    """Hoàn tác các thao tác AI vừa thực thi khi người dùng bấm nút '↩️ Hoàn tác'."""
+    """Hoàn tác toàn bộ thao tác AI vừa thực thi khi người dùng bấm nút '↩️ Hoàn tác'."""
     uid = user.id if user else None
     undone_summaries: List[str] = []
 
@@ -765,6 +940,11 @@ def undo_executed_ai_actions(
             if t:
                 undone_summaries.append(f"Đã xóa lại việc '{t.title}'")
                 db.delete(t)
+        elif act_type == "RESCHEDULE_TASK":
+            t = db.query(DailyMatrixTask).filter(DailyMatrixTask.id == rec_id, DailyMatrixTask.user_id == uid).first()
+            if t and item.get("prev_date"):
+                t.date = _parse_safe_iso_date(item.get("prev_date"), vn_today())
+                undone_summaries.append(f"Đã trả '{t.title}' về ngày {t.date.strftime('%d/%m')}")
         elif act_type == "COMPLETE_TASK":
             t = db.query(DailyMatrixTask).filter(DailyMatrixTask.id == rec_id, DailyMatrixTask.user_id == uid).first()
             if t:
@@ -776,7 +956,6 @@ def undo_executed_ai_actions(
             if tx:
                 jar = db.query(FinancialJar).filter(FinancialJar.id == tx.jar_id).first()
                 if jar:
-                    # Đảo ngược biến động số dư (tx.amount âm cho chi tiêu, dương cho thu nhập)
                     jar.current_balance = round(float(jar.current_balance or 0) - float(tx.amount or 0), 0)
                 undone_summaries.append(f"Đã hoàn tác giao dịch {int(tx.amount):,}đ ({tx.description})")
                 db.delete(tx)
@@ -792,7 +971,22 @@ def undo_executed_ai_actions(
     return undone_summaries
 
 
-def build_suggestion_button_label(action: Dict[str, Any]) -> str:
+def build_suggestion_button_label(actions: List[Dict[str, Any]]) -> str:
+    """Sinh nhãn nút xác nhận tự nhiên cho 1 hoặc nhiều hành động trong cùng 1 câu tâm sự."""
+    if not actions:
+        return "✅ Thực hiện giúp tui"
+    if len(actions) > 1:
+        types = {(a.get("type") or "").upper() for a in actions}
+        total_amt = sum(round(abs(float(a.get("amount") or 0)), 0) for a in actions)
+        if types == {"LOG_EXPENSE"} and total_amt > 0:
+            return f"✅ Ghi cả {len(actions)} khoản chi (-{int(total_amt):,}đ)"
+        if types == {"LOG_INCOME"} and total_amt > 0:
+            return f"✅ Ghi cả {len(actions)} khoản thu (+{int(total_amt):,}đ)"
+        if types.issubset({"ADD_TASK", "RESCHEDULE_TASK"}):
+            return f"✅ Chốt lên lịch ({len(actions)} việc)"
+        return f"✅ Thực hiện cả {len(actions)} mục"
+
+    action = actions[0]
     act_type = (action.get("type") or "").upper()
     amt = round(abs(float(action.get("amount") or 0)), 0)
     title = (action.get("title") or "").strip()[:22]
@@ -801,11 +995,14 @@ def build_suggestion_button_label(action: Dict[str, Any]) -> str:
     if act_type == "LOG_INCOME" and amt > 0:
         return f"✅ Ghi thu +{int(amt):,}đ"
     if act_type == "ADD_TASK":
-        return f"✅ Thêm việc: {title or 'Mới'}"
+        return f"✅ Lên lịch: {title or 'Việc mới'}"
+    if act_type == "RESCHEDULE_TASK":
+        d_raw = (action.get("date") or "")[-5:].replace("-", "/")
+        return f"✅ Dời sang {d_raw}" if d_raw else "✅ Dời lịch giúp tui"
     if act_type == "COMPLETE_TASK":
-        return f"✅ Đánh dấu xong"
+        return "✅ Đánh dấu xong"
     if act_type == "ADD_GIG_SHIFT":
-        return f"✅ Lên lịch ca chạy"
+        return "✅ Lên lịch ca chạy"
     return "✅ Thực hiện giúp tui"
 
 
@@ -817,12 +1014,11 @@ def handle_natural_telegram_conversation(
     update_id: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Xử lý toàn bộ 1 lượt nhắn tin tự nhiên trên Telegram:
+    Xử lý trọn vẹn 1 lượt trò chuyện AI cá nhân hóa trên Telegram:
     - Chống xử lý lặp update_id
-    - Nạp lịch sử hội thoại & dữ liệu cá nhân trực tiếp
-    - Gọi Gemini (hoặc fallback thông minh)
-    - Thực thi EXECUTE hoặc gắn nút xác nhận SUGGEST
-    - Trả về { "html_chunks": [...], "reply_markup": {...}, "assistant_msg_id": int }
+    - Nạp lịch sử hội thoại + hồ sơ cá nhân hóa thật 100% của đúng user
+    - Gọi Gemini 2.5 Flash (hoặc fallback tự nhiên)
+    - Lưu ghi nhớ cá nhân mới (nếu có) & thực thi EXECUTE / đề xuất đa mục SUGGEST
     """
     uid = user.id if user else None
     friendly_name = resolve_friendly_first_name(user)
@@ -836,12 +1032,11 @@ def handle_natural_telegram_conversation(
         if dup:
             return None
 
-    # Đọc 12 tin nhắn gần nhất của cuộc trò chuyện này trước khi thêm tin mới
     recent_rows = (
         db.query(TelegramChatMessage)
         .filter(TelegramChatMessage.chat_id == chat_id)
         .order_by(TelegramChatMessage.id.desc())
-        .limit(12)
+        .limit(14)
         .all()
     )
     recent_rows.reverse()
@@ -857,20 +1052,25 @@ def handle_natural_telegram_conversation(
     db.add(user_msg_row)
     db.commit()
 
-    live_context = build_user_live_context(db, user)
+    setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == uid).first() if uid else None
+    live_context = build_user_live_context(db, user, setting=setting)
     ai_result = call_gemini_telegram_agent(friendly_name, user_text, history, live_context)
     if not ai_result:
         ai_result = build_fallback_agent_response(friendly_name, user_text, live_context)
 
+    mem_to_save = (ai_result.get("personal_memory_to_save") or "").strip()
+    if mem_to_save and uid:
+        save_user_personal_memory(db, uid, mem_to_save)
+
     reply_raw = (ai_result.get("reply") or "").strip()
     if not reply_raw:
-        reply_raw = f"Tui nghe rõ rồi nha {friendly_name}! Cần tui hỗ trợ thêm gì cứ nhắn nhé."
+        reply_raw = f"Tui nghe rõ rồi nha {friendly_name}! Cứ kể tiếp hoặc bảo tui hỗ trợ nhé."
 
     raw_actions = ai_result.get("actions") or []
     executed_records: List[Dict[str, Any]] = []
     suggested_actions: List[Dict[str, Any]] = []
 
-    for act in raw_actions[:3]:
+    for act in raw_actions[:5]:
         if not isinstance(act, dict):
             continue
         act_type = (act.get("type") or "NONE").upper()
@@ -888,9 +1088,8 @@ def handle_natural_telegram_conversation(
     if executed_records:
         meta_payload = {"mode": "EXECUTED", "items": executed_records}
     elif suggested_actions:
-        meta_payload = {"mode": "SUGGESTED", "proposals": suggested_actions[:1]}
+        meta_payload = {"mode": "SUGGESTED", "proposals": suggested_actions[:5]}
 
-    # Kèm dòng xác nhận nhỏ dưới câu trả lời nếu có thao tác thực thi trực tiếp
     full_reply_md = reply_raw
     if executed_records:
         summary_lines = "\n".join(f"⚡ `{it['summary']}`" for it in executed_records)
@@ -915,8 +1114,7 @@ def handle_natural_telegram_conversation(
             ]
         }
     elif suggested_actions:
-        first_sug = suggested_actions[0]
-        btn_label = build_suggestion_button_label(first_sug)
+        btn_label = build_suggestion_button_label(suggested_actions)
         reply_markup = {
             "inline_keyboard": [
                 [

@@ -65,10 +65,12 @@ def get_deadlines(
         else:
             query = query.filter(SchoolClassSchedule.user_id.is_(None))
         school_classes = query.all()
-        if not school_classes:
-            from app.services.phenikaa_sync import trigger_phenikaa_sync
-            trigger_phenikaa_sync(db, user_id=real_user.id if real_user else None, force=True)
-            school_classes = query.all()
+        if not school_classes and real_user:
+            from app.services.phenikaa_sync import get_or_create_sync_setting, trigger_phenikaa_sync
+            sync_st = get_or_create_sync_setting(db, real_user.id)
+            if sync_st and sync_st.auto_sync_enabled:
+                trigger_phenikaa_sync(db, user_id=real_user.id, force=True)
+                school_classes = query.all()
     except Exception as e:
         logger.warning(f"Could not load school classes for deadlines: {e}")
 
