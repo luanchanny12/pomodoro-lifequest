@@ -1623,7 +1623,7 @@ def delete_telegram_webhook_for_token(token: str, drop_pending: bool = False) ->
 
 
 def is_remote_ai_backend_ready(base_url: str) -> bool:
-    """Kiểm tra server Cloud đích đã có Trợ lý AI Gemini (>= 3.4.0) và GEMINI_API_KEY hoạt động 24/7 chưa."""
+    """Kiểm tra server Cloud đích đã lên bản >= 3.7.1 và GEMINI_API_KEY trên Cloud thực sự hợp lệ (không bị sai ký tự)."""
     health_url = f"{base_url.rstrip('/')}/api/health"
     try:
         req = urllib.request.Request(health_url)
@@ -1632,7 +1632,7 @@ def is_remote_ai_backend_ready(base_url: str) -> bool:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
             ver = str((data or {}).get("version") or "")
-            return ver >= "3.4.0" and bool((data or {}).get("ai_ready"))
+            return ver >= "3.7.1" and bool((data or {}).get("ai_ready"))
     except Exception:
         return False
 

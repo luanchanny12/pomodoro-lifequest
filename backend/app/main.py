@@ -292,11 +292,39 @@ def root():
     }
 
 
+_ai_key_check_cache = {"key": "", "valid": False, "ts": 0.0}
+
+
+def _check_gemini_key_valid() -> bool:
+    import time
+    import urllib.request
+
+    k = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not k:
+        return False
+    now_t = time.time()
+    if _ai_key_check_cache["key"] == k and (now_t - _ai_key_check_cache["ts"]) < 600:
+        return bool(_ai_key_check_cache["valid"])
+    try:
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={k}&pageSize=1"
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            ok = resp.status == 200
+    except Exception:
+        ok = False
+    _ai_key_check_cache.update({"key": k, "valid": ok, "ts": now_t})
+    return ok
+
+
 @app.get("/api/health")
 def health():
-    """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ & phiên bản AI."""
+    """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ & tính hợp lệ thật của GEMINI_API_KEY."""
+    has_key = bool((os.getenv("GEMINI_API_KEY") or "").strip())
+    key_valid = _check_gemini_key_valid() if (has_key and not os.getenv("TESTING")) else has_key
     return {
         "status": "ok",
-        "version": "3.7.0-multimodal-pomo-free-study",
-        "ai_ready": bool((os.getenv("GEMINI_API_KEY") or "").strip()),
+        "version": "3.7.1-multimodal-failover",
+        "ai_ready": key_valid,
+        "ai_key_configured": has_key,
     }

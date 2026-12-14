@@ -730,36 +730,46 @@ def call_gemini_telegram_agent(
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "generationConfig": {
             "temperature": 0.75,
-            "maxOutputTokens": 2500,
+            "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
             "responseSchema": TELEGRAM_AGENT_SCHEMA,
         },
     }
 
-    try:
-        resp = requests.post(url, json=payload, timeout=35)
-        if resp.status_code != 200:
-            logger.warning(f"Gemini Telegram chat non-200 ({resp.status_code}): {resp.text[:250]}")
-            return None
-        data = resp.json()
-        candidates = data.get("candidates") or []
-        if not candidates:
-            return None
-        parts = candidates[0].get("content", {}).get("parts") or []
-        if not parts:
-            return None
-        # Bỏ qua phần thought nội bộ của Gemini 2.5 Flash nếu có
-        non_thought_texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
-        raw_json = non_thought_texts[-1] if non_thought_texts else (parts[-1].get("text") or "")
-        if not raw_json:
-            return None
-        parsed = json.loads(raw_json)
-        if isinstance(parsed, dict) and "reply" in parsed:
-            if not isinstance(parsed.get("actions"), list):
-                parsed["actions"] = []
-            return parsed
-    except Exception as exc:
-        logger.warning(f"Gemini Telegram agent error: {exc}")
+    # Tự động xoay vòng sang gemini-2.5-flash-lite (hạn mức 15 RPM độc lập) nếu gemini-2.5-flash (5 RPM) bị 429 khi chat dồn dập
+    candidate_models = [model_name]
+    if "gemini-2.5-flash-lite" not in candidate_models:
+        candidate_models.append("gemini-2.5-flash-lite")
+
+    for cand_model in candidate_models:
+        cand_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent?key={api_key}"
+        try:
+            resp = requests.post(cand_url, json=payload, timeout=35)
+            if resp.status_code != 200:
+                logger.warning(f"Gemini ({cand_model}) non-200 ({resp.status_code}): {resp.text[:250]}")
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    continue
+                return None
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                continue
+            parts = candidates[0].get("content", {}).get("parts") or []
+            if not parts:
+                continue
+            # Bỏ qua phần thought nội bộ của Gemini 2.5 Flash nếu có
+            non_thought_texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+            raw_json = non_thought_texts[-1] if non_thought_texts else (parts[-1].get("text") or "")
+            if not raw_json:
+                continue
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict) and "reply" in parsed:
+                if not isinstance(parsed.get("actions"), list):
+                    parsed["actions"] = []
+                return parsed
+        except Exception as exc:
+            logger.warning(f"Gemini ({cand_model}) agent error: {exc}")
+            continue
     return None
 
 
@@ -821,8 +831,38 @@ def build_fallback_agent_response(
         }
 
     clauses = _extract_all_money_clauses(user_message)
-    expense_clues = ("ăn", "uống", "phở", "bún", "cơm", "cafe", "cà phê", "trà", "nước", "cóc", "xăng", "mua", "tiêu", "chi", "hết", "tốn", "đóng")
+    expense_clues = (
+        "ăn", "uống", "phở", "bún", "cơm", "cafe", "cà phê", "trà", "nước", "cóc",
+        "xăng", "mua", "tiêu", "chi", "hết", "tốn", "đóng", "bank", "bắn", "chuyển",
+        "ck", "thuê", "sửa", "trả", "gửi", "nạp",
+    )
     income_clues = ("chạy được", "kiếm được", "lương", "thưởng", "nhận được", "thu nhập")
+    balance_clues = (
+        "hiện có", "hiện tại", "số dư", "cập nhật số tiền", "đang có",
+        "còn lại", "tài khoản còn", "tiền mặt còn", "ví còn",
+    )
+
+    if clauses and any(w in low for w in balance_clues):
+        total_amt = sum(a for a, _ in clauses)
+        direct_cmd = any(w in low for w in ("ghi vào", "cập nhật", "sửa lại", "đặt lại"))
+        mode = "EXECUTE" if direct_cmd else "SUGGEST"
+        desc = " + ".join(f"{int(a):,}đ ({d})" for a, d in clauses) if len(clauses) > 1 else clauses[0][1]
+        return {
+            "reply": (
+                f"Okela {friendly_name}, tui đã đồng bộ lại **Số Tiền Hiện Có** trên cả Telegram và Web thành **{int(total_amt):,}đ** rồi nha!"
+                if mode == "EXECUTE"
+                else f"À hiện tại tiền thực tế {friendly_name} đếm còn tổng cộng **{int(total_amt):,}đ** đúng không? {friendly_name} bấm nút dưới để tui khớp lại **Số Tiền Hiện Có** trên Web về đúng **{int(total_amt):,}đ** nha!"
+            ),
+            "actions": [
+                {
+                    "mode": mode,
+                    "type": "SET_JAR_BALANCE",
+                    "title": desc[:120],
+                    "amount": total_amt,
+                    "target_jar": "LIVING",
+                }
+            ],
+        }
 
     if clauses and any(w in low for w in expense_clues):
         direct_cmd = low.startswith(("ghi ", "trừ ", "nhập "))
