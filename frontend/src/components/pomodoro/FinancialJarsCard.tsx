@@ -53,9 +53,13 @@ import { getLocalTodayYmd } from '@/utils/deadlineUtils'
 
 interface Props {
   className?: string
+  initialTab?: 'goals' | 'shifts' | 'daily'
 }
 
-export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
+export const FinancialJarsCard: React.FC<Props> = ({
+  className = '',
+  initialTab = 'goals',
+}) => {
   const [jars, setJars] = useState<FinancialJar[]>([])
   const [plan, setPlan] = useState<TetEarningPlan | null>(null)
   const [advice, setAdvice] = useState<DualCoachAdvice | null>(null)
@@ -63,7 +67,11 @@ export const FinancialJarsCard: React.FC<Props> = ({ className = '' }) => {
   const [schoolSchedules, setSchoolSchedules] = useState<SchoolScheduleItem[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
-  const [activeFinanceTab, setActiveFinanceTab] = useState<'goals' | 'shifts' | 'daily'>('goals')
+  const [activeFinanceTab, setActiveFinanceTab] = useState<'goals' | 'shifts' | 'daily'>(initialTab)
+
+  useEffect(() => {
+    setActiveFinanceTab(initialTab)
+  }, [initialTab])
 
   // Modals state
   const [isGigModalOpen, setIsGigModalOpen] = useState(false)

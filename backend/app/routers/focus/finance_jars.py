@@ -27,6 +27,9 @@ from app.schemas import (
     FinancialSubGoalResponse,
     JarTransferRequest,
     JarTransactionCreate,
+    JarTransactionUpdateRequest,
+    WalletBalanceSyncRequest,
+    CashflowCategoryStat,
     DailyIncomeRequest,
     JarTransactionResponse,
     DailyCashflowResponse,
@@ -843,9 +846,23 @@ def transfer_between_jars(
 
 # --- 2. TRANSACTIONS & FAST EXPENSE / GIG DEPOSIT ---
 
-def _format_tx_list(db: Session, txs: List[JarTransaction]) -> List[JarTransactionResponse]:
+CASHFLOW_CATEGORY_LABELS: Dict[str, str] = {
+    "an_uong": "🍜 Ăn uống",
+    "xang_xe": "⛽ Xăng xe & Di chuyển",
+    "mua_sam": "🛒 Mua sắm",
+    "hoc_tap": "📚 Học tập",
+    "khac": "💡 Chi tiêu khác",
+}
+
+
+def _format_tx_list(
+    db: Session,
+    txs: List[JarTransaction],
+    balance_after_map: Optional[Dict[int, float]] = None,
+) -> List[JarTransactionResponse]:
     jar_ids = {t.jar_id for t in txs if t.jar_id}
     jars_map = {j.id: j.name for j in db.query(FinancialJar).filter(FinancialJar.id.in_(jar_ids)).all()} if jar_ids else {}
+    b_map = balance_after_map or {}
     return [
         JarTransactionResponse(
             id=t.id,
@@ -855,6 +872,7 @@ def _format_tx_list(db: Session, txs: List[JarTransaction]) -> List[JarTransacti
             transaction_type=t.transaction_type,
             category=t.category,
             description=t.description,
+            balance_after=b_map.get(t.id),
             transaction_time=t.transaction_time,
             created_at=t.created_at,
         )
@@ -901,46 +919,293 @@ def get_transactions(
 @router.get("/daily-cashflow", response_model=DailyCashflowResponse)
 def get_daily_cashflow(
     target_date: Optional[datetime.date] = None,
+    period: str = Query("day", description="Kỳ xem dòng tiền: day | week | month"),
     db: Session = Depends(get_db),
     user: Optional[User] = Depends(get_current_user_optional),
 ):
-    """Tổng hợp dòng tiền Thu - Chi theo ngày cho mục Quản lý Chi Tiêu Hằng Ngày."""
+    """
+    Sổ Ví & Dòng Tiền Minh Bạch (kiểu sao kê Ngân hàng / MoMo):
+    - Tính chính xác Số dư đầu kỳ -> +Kiếm được -> -Đã tiêu -> -Cất vào Hũ = Số dư cuối kỳ.
+    - Gắn `balance_after` (Ví còn lại sau từng giao dịch) và phân tích tỷ trọng danh mục chi tiêu.
+    """
     real_user = _get_real_user(user)
     user_id = real_user.id if real_user else None
     ref_date = target_date or vn_today()
+    norm_period = (period or "day").strip().lower()
+    if norm_period not in ("day", "week", "month"):
+        norm_period = "day"
+
+    if norm_period == "week":
+        start_d = ref_date - datetime.timedelta(days=6)
+    elif norm_period == "month":
+        start_d = ref_date.replace(day=1)
+    else:
+        start_d = ref_date
+    end_d = ref_date
 
     jars = _get_or_create_default_jars(db, user_id)
     living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+    living_now = round(float(living_jar.current_balance or 0), 0) if living_jar else 0.0
 
+    user_filter = (
+        JarTransaction.user_id == user_id if user_id else JarTransaction.user_id.is_(None)
+    )
     txs = (
         db.query(JarTransaction)
         .filter(
-            JarTransaction.user_id == user_id if user_id else JarTransaction.user_id.is_(None),
-            func.date(JarTransaction.transaction_time) == ref_date,
+            user_filter,
+            func.date(JarTransaction.transaction_time) >= start_d,
+            func.date(JarTransaction.transaction_time) <= end_d,
         )
         .order_by(desc(JarTransaction.transaction_time), desc(JarTransaction.id))
         .all()
     )
 
+    # Tính số dư Ví tại thời điểm kết thúc end_d bằng cách trừ ngược các giao dịch phát sinh sau end_d
+    future_delta = 0.0
+    if living_jar:
+        future_sum = (
+            db.query(func.coalesce(func.sum(JarTransaction.amount), 0.0))
+            .filter(
+                user_filter,
+                JarTransaction.jar_id == living_jar.id,
+                func.date(JarTransaction.transaction_time) > end_d,
+            )
+            .scalar()
+        )
+        future_delta = round(float(future_sum or 0.0), 0)
+
+    closing_bal = round(living_now - future_delta, 0)
+    running_bal = closing_bal
+    balance_after_map: Dict[int, float] = {}
+
+    for t in txs:
+        if living_jar and t.jar_id == living_jar.id:
+            balance_after_map[t.id] = running_bal
+            running_bal = round(running_bal - float(t.amount or 0), 0)
+
+    opening_bal = running_bal
+
     today_income = round(
-        sum(float(t.amount) for t in txs if float(t.amount or 0) > 0 and t.transaction_type in ("INCOME", "INCOME_GIG")),
+        sum(
+            float(t.amount)
+            for t in txs
+            if float(t.amount or 0) > 0 and t.transaction_type in ("INCOME", "INCOME_GIG", "INITIAL")
+        ),
+        0,
+    )
+    gig_income = round(
+        sum(
+            float(t.amount)
+            for t in txs
+            if float(t.amount or 0) > 0 and t.transaction_type == "INCOME_GIG"
+        ),
         0,
     )
     today_expense = round(
-        sum(abs(float(t.amount)) for t in txs if float(t.amount or 0) < 0 and t.transaction_type == "EXPENSE"),
+        sum(
+            abs(float(t.amount))
+            for t in txs
+            if float(t.amount or 0) < 0 and t.transaction_type == "EXPENSE"
+        ),
+        0,
+    )
+    allocated_to_savings = round(
+        sum(
+            abs(float(t.amount))
+            for t in txs
+            if living_jar
+            and t.jar_id == living_jar.id
+            and float(t.amount or 0) < 0
+            and t.transaction_type in ("SUBGOAL_ALLOCATE", "TRANSFER")
+        ),
+        0,
+    )
+    balance_adjustment = round(
+        sum(
+            float(t.amount)
+            for t in txs
+            if living_jar and t.jar_id == living_jar.id and t.transaction_type == "BALANCE_SYNC"
+        ),
         0,
     )
     today_net = round(today_income - today_expense, 0)
 
+    # Phân tích tỷ trọng chi tiêu theo danh mục
+    cat_totals: Dict[str, Dict[str, Any]] = {}
+    for t in txs:
+        if float(t.amount or 0) < 0 and t.transaction_type == "EXPENSE":
+            ck = (t.category or "khac").strip().lower()
+            if ck not in CASHFLOW_CATEGORY_LABELS:
+                ck = "khac"
+            entry = cat_totals.setdefault(ck, {"amount": 0.0, "count": 0})
+            entry["amount"] += abs(float(t.amount))
+            entry["count"] += 1
+
+    breakdown: List[CashflowCategoryStat] = []
+    for ck, info in sorted(cat_totals.items(), key=lambda kv: kv[1]["amount"], reverse=True):
+        amt_val = round(info["amount"], 0)
+        pct_val = round((amt_val / today_expense) * 100.0, 1) if today_expense > 0 else 0.0
+        breakdown.append(
+            CashflowCategoryStat(
+                category=ck,
+                label=CASHFLOW_CATEGORY_LABELS.get(ck, "💡 Khác"),
+                amount=amt_val,
+                percent=pct_val,
+                count=info["count"],
+            )
+        )
+
     return DailyCashflowResponse(
         date=ref_date.isoformat(),
+        period=norm_period,
+        start_date=start_d.isoformat(),
+        end_date=end_d.isoformat(),
+        opening_balance=opening_bal,
+        closing_balance=closing_bal,
         today_income=today_income,
+        gig_income=gig_income,
         today_expense=today_expense,
+        allocated_to_savings=allocated_to_savings,
+        balance_adjustment=balance_adjustment,
         today_net=today_net,
         living_jar_id=living_jar.id if living_jar else None,
-        living_jar_balance=round(float(living_jar.current_balance or 0), 0) if living_jar else 0.0,
-        transactions=_format_tx_list(db, txs),
+        living_jar_balance=living_now,
+        category_breakdown=breakdown,
+        transactions=_format_tx_list(db, txs, balance_after_map=balance_after_map),
     )
+
+
+@router.post("/wallet/sync-balance")
+def sync_wallet_actual_balance(
+    payload: WalletBalanceSyncRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Đặt lại Số Tiền Hiện Có thực tế trong ví (tạo bản ghi BALANCE_SYNC chuẩn sổ cái)."""
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+    new_bal = round(float(payload.actual_balance or 0), 0)
+    if abs(new_bal) > 5_000_000_000:
+        raise HTTPException(status_code=400, detail="Số dư không được vượt quá 5 tỷ đồng!")
+
+    jars = _get_or_create_default_jars(db, user_id)
+    living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+    if not living_jar:
+        raise HTTPException(status_code=400, detail="Không tìm thấy Ví Sinh Hoạt!")
+
+    now = vn_now()
+    prev_bal = round(float(living_jar.current_balance or 0), 0)
+    delta = round(new_bal - prev_bal, 0)
+    living_jar.current_balance = new_bal
+    living_jar.updated_at = now
+
+    note_suffix = f" ({payload.note.strip()})" if payload.note and payload.note.strip() else ""
+    tx = JarTransaction(
+        jar_id=living_jar.id,
+        user_id=user_id,
+        amount=delta,
+        transaction_type="BALANCE_SYNC",
+        category="dong_bo_so_du",
+        description=f"Khớp lại Số Tiền Hiện Có{note_suffix}: {int(new_bal):,}đ",
+        transaction_time=now,
+    )
+    db.add(tx)
+    db.commit()
+    db.refresh(living_jar)
+    db.refresh(tx)
+    return {
+        "status": "success",
+        "prev_balance": prev_bal,
+        "living_jar_balance": new_bal,
+        "delta": delta,
+        "message": f"Đã cập nhật Số Tiền Hiện Có thành {int(new_bal):,}đ!",
+    }
+
+
+@router.put("/transactions/{tx_id}", response_model=JarTransactionResponse)
+def update_jar_transaction(
+    tx_id: int,
+    payload: JarTransactionUpdateRequest,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Sửa số tiền, danh mục hoặc nội dung của một giao dịch và tự động bù trừ số dư Ví/Hũ."""
+    tx = db.query(JarTransaction).filter(JarTransaction.id == tx_id).first()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Không tìm thấy giao dịch!")
+    _verify_resource_ownership(tx, user)
+
+    jar = db.query(FinancialJar).filter(FinancialJar.id == tx.jar_id).first() if tx.jar_id else None
+    old_amount = round(float(tx.amount or 0), 0)
+
+    if payload.amount is not None:
+        mag = round(abs(float(payload.amount)), 0)
+        if mag <= 0 or mag > 500_000_000:
+            raise HTTPException(status_code=400, detail="Số tiền giao dịch phải lớn hơn 0đ và không quá 500 triệu!")
+        is_negative = (tx.transaction_type in ("EXPENSE", "SUBGOAL_ALLOCATE")) or (old_amount < 0 and tx.transaction_type != "BALANCE_SYNC")
+        new_signed = -mag if is_negative else mag
+        delta = round(new_signed - old_amount, 0)
+        tx.amount = new_signed
+        if jar:
+            jar.current_balance = round(float(jar.current_balance or 0) + delta, 0)
+            jar.updated_at = vn_now()
+
+    if payload.category is not None and payload.category.strip():
+        tx.category = payload.category.strip()
+    if payload.description is not None:
+        clean_desc = payload.description.strip()
+        if len(clean_desc) > 255:
+            raise HTTPException(status_code=400, detail="Mô tả không quá 255 ký tự!")
+        tx.description = clean_desc or tx.description
+
+    db.commit()
+    db.refresh(tx)
+    return _format_tx_list(db, [tx])[0]
+
+
+@router.delete("/transactions/{tx_id}")
+def delete_jar_transaction(
+    tx_id: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Xóa giao dịch ghi nhầm/trùng và tự động hoàn trả lại đúng số dư vào Ví/Hũ liên quan."""
+    tx = db.query(JarTransaction).filter(JarTransaction.id == tx_id).first()
+    if not tx:
+        raise HTTPException(status_code=404, detail="Không tìm thấy giao dịch!")
+    _verify_resource_ownership(tx, user)
+
+    now = vn_now()
+    amt = round(float(tx.amount or 0), 0)
+    jar = db.query(FinancialJar).filter(FinancialJar.id == tx.jar_id).first() if tx.jar_id else None
+    if jar:
+        jar.current_balance = round(float(jar.current_balance or 0) - amt, 0)
+        jar.updated_at = now
+
+    # Nếu xóa giao dịch phân bổ vào mục tiêu con, giảm trừ tương ứng ở mục tiêu con đó
+    if tx.transaction_type == "SUBGOAL_ALLOCATE" and amt < 0:
+        sgs = db.query(FinancialSubGoal).filter(
+            FinancialSubGoal.user_id == tx.user_id if tx.user_id else FinancialSubGoal.user_id.is_(None)
+        ).all()
+        desc_low = (tx.description or "").lower()
+        for sg in sgs:
+            if sg.title and sg.title.lower() in desc_low:
+                sg.saved_amount = max(0.0, round(float(sg.saved_amount or 0) - abs(amt), 0))
+                if sg.target_amount and sg.saved_amount < sg.target_amount:
+                    sg.is_completed = False
+                    sg.completed_at = None
+                sg.updated_at = now
+                break
+
+    desc_copy = tx.description or tx.category
+    db.delete(tx)
+    db.commit()
+    return {
+        "status": "success",
+        "restored_jar_balance": round(float(jar.current_balance or 0), 0) if jar else 0.0,
+        "message": f"Đã xóa giao dịch '{desc_copy}' và hoàn trả số dư!",
+    }
 
 
 @router.post("/income")

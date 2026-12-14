@@ -73,7 +73,7 @@ const AIFloatingBuddyComponent: React.FC<AIFloatingBuddyProps> = ({
   }
 
   return (
-    <div className="fixed bottom-5 right-5 z-40 flex flex-col items-end">
+    <div className="fixed bottom-20 md:bottom-5 right-4 md:right-5 z-30 flex flex-col items-end">
       {/* Speech Bubble */}
       {isBubbleVisible && prompt && (
         <div className="mb-3 w-80 max-w-[calc(100vw-2.5rem)] p-4 rounded-3xl bg-[#141721]/95 backdrop-blur-2xl border border-indigo-500/40 shadow-2xl shadow-indigo-950/60 animate-in fade-in slide-in-from-bottom-4 duration-300 text-white relative">

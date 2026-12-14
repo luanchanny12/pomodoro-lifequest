@@ -32,6 +32,7 @@ interface FinanceScheduleHubCardProps {
   onRefreshDeadlines: () => Promise<void> | void
   onStartPomodoro?: (goalId: number) => void
   onOpenHubModal: (tab?: 'finance' | 'schedule') => void
+  onSelectDirectSection?: (section: 'cashflow' | 'today' | 'shifts' | 'jars') => void
   onOpenNotificationSettings?: () => void
   onOpenAuthModal?: () => void
 }
@@ -43,6 +44,7 @@ const FinanceScheduleHubCardComponent: React.FC<FinanceScheduleHubCardProps> = (
   onRefreshDeadlines,
   onStartPomodoro,
   onOpenHubModal,
+  onSelectDirectSection,
   onOpenNotificationSettings,
   onOpenAuthModal,
 }) => {
@@ -274,6 +276,44 @@ const FinanceScheduleHubCardComponent: React.FC<FinanceScheduleHubCardProps> = (
             </button>
           </div>
         </div>
+
+        {/* ── DẢI 4 NÚT MỞ THẲNG 1 CHẠM (KHÔNG QUA POPUP / TAB CON SÂU) ── */}
+        {onSelectDirectSection && (
+          <div className="mt-3 pt-2.5 border-t border-slate-800/90 grid grid-cols-2 sm:grid-cols-4 gap-2 relative z-10">
+            <button
+              type="button"
+              onClick={() => onSelectDirectSection('cashflow')}
+              className="px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 text-xs font-extrabold flex items-center justify-center gap-1.5 transition active:scale-95 cursor-pointer"
+            >
+              <Wallet className="w-3.5 h-3.5" />
+              <span>💸 Sổ Thu – Chi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSelectDirectSection('today')}
+              className="px-3 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 text-xs font-extrabold flex items-center justify-center gap-1.5 transition active:scale-95 cursor-pointer"
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span>📅 Lịch & Việc</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSelectDirectSection('shifts')}
+              className="px-3 py-2 rounded-xl bg-teal-500/15 hover:bg-teal-500/25 text-teal-300 border border-teal-500/35 text-xs font-extrabold flex items-center justify-center gap-1.5 transition active:scale-95 cursor-pointer"
+            >
+              <TrendingUp className="w-3.5 h-3.5" />
+              <span>🛵 Ca Chạy Ship</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSelectDirectSection('jars')}
+              className="px-3 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 text-xs font-extrabold flex items-center justify-center gap-1.5 transition active:scale-95 cursor-pointer"
+            >
+              <Coins className="w-3.5 h-3.5" />
+              <span>🏺 Hũ Tiết Kiệm</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* ── EXPANDED INLINE VIEW (Only if user toggles "Mở rộng trên trang") ── */}

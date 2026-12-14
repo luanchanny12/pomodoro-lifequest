@@ -368,17 +368,35 @@ export interface JarTransaction {
   transaction_type: string
   category: string
   description?: string
+  balance_after?: number | null
   transaction_time?: string
   created_at?: string
 }
 
+export interface CashflowCategoryStat {
+  category: string
+  label: string
+  amount: number
+  percent: number
+  count: number
+}
+
 export interface DailyCashflowResponse {
   date: string
+  period?: 'day' | 'week' | 'month'
+  start_date?: string
+  end_date?: string
+  opening_balance?: number
+  closing_balance?: number
   today_income: number
+  gig_income?: number
   today_expense: number
+  allocated_to_savings?: number
+  balance_adjustment?: number
   today_net: number
   living_jar_id?: number | null
   living_jar_balance: number
+  category_breakdown?: CashflowCategoryStat[]
   transactions: JarTransaction[]
 }
 
@@ -1256,10 +1274,42 @@ export const focusService = {
     return res.data
   },
 
-  getDailyCashflow: async (targetDate?: string): Promise<DailyCashflowResponse> => {
-    const params: Record<string, string> = {}
+  getDailyCashflow: async (
+    targetDate?: string,
+    period: 'day' | 'week' | 'month' = 'day'
+  ): Promise<DailyCashflowResponse> => {
+    const params: Record<string, string> = { period }
     if (targetDate) params.target_date = targetDate
     const res = await api.get('/finance/daily-cashflow', { params })
+    return res.data
+  },
+
+  syncWalletBalance: async (
+    actual_balance: number,
+    note?: string
+  ): Promise<{
+    status: string
+    prev_balance: number
+    living_jar_balance: number
+    delta: number
+    message: string
+  }> => {
+    const res = await api.post('/finance/wallet/sync-balance', { actual_balance, note })
+    return res.data
+  },
+
+  updateJarTransaction: async (
+    txId: number,
+    data: { amount?: number; category?: string; description?: string }
+  ): Promise<JarTransaction> => {
+    const res = await api.put(`/finance/transactions/${txId}`, data)
+    return res.data
+  },
+
+  deleteJarTransaction: async (
+    txId: number
+  ): Promise<{ status: string; restored_jar_balance: number; message: string }> => {
+    const res = await api.delete(`/finance/transactions/${txId}`)
     return res.data
   },
 

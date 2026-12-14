@@ -1342,17 +1342,46 @@ class JarTransactionResponse(BaseModel):
     transaction_type: str
     category: str
     description: Optional[str] = None
+    balance_after: Optional[float] = None
     transaction_time: Optional[datetime.datetime] = None
     created_at: Optional[datetime.datetime] = None
 
 
+class JarTransactionUpdateRequest(BaseModel):
+    amount: Optional[float] = None
+    category: Optional[str] = None
+    description: Optional[str] = None
+
+
+class WalletBalanceSyncRequest(BaseModel):
+    actual_balance: float
+    note: Optional[str] = None
+
+
+class CashflowCategoryStat(BaseModel):
+    category: str
+    label: str
+    amount: float = 0.0
+    percent: float = 0.0
+    count: int = 0
+
+
 class DailyCashflowResponse(BaseModel):
     date: str
+    period: str = "day"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    opening_balance: float = 0.0
+    closing_balance: float = 0.0
     today_income: float = 0.0
+    gig_income: float = 0.0
     today_expense: float = 0.0
+    allocated_to_savings: float = 0.0
+    balance_adjustment: float = 0.0
     today_net: float = 0.0
     living_jar_id: Optional[int] = None
     living_jar_balance: float = 0.0
+    category_breakdown: List[CashflowCategoryStat] = []
     transactions: List[JarTransactionResponse] = []
 
 
