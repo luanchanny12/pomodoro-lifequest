@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from app.models import (
     SchoolClassSchedule,
     SchoolClassAttendance,
     TelegramChatMessage,
+    TelegramPomodoroTimer,
     DailyMatrixTask,
     StudyGoal,
 )
@@ -39,23 +41,26 @@ _webhook_active_cache: Dict[str, tuple] = {}  # token -> (checked_ts, has_webhoo
 # Bàn phím nút bấm cố định ngay dưới khung chat Telegram — người dùng chỉ cần chạm 1 phát không phải gõ lệnh
 MAIN_REPLY_KEYBOARD: Dict[str, Any] = {
     "keyboard": [
-        [{"text": "📅 Lịch hôm nay"}, {"text": "🗓️ Lịch cả tuần"}],
+        [{"text": "📅 Lịch hôm nay"}, {"text": "💸 Thu chi hôm nay"}],
         [{"text": "✅ Việc cần làm"}, {"text": "🏺 Hũ tài chính"}],
-        [{"text": "🛵 Ca chạy mục tiêu"}, {"text": "💸 Thu chi hôm nay"}],
-        [{"text": "🧹 Xóa nhớ chat AI"}, {"text": "📋 Menu trợ giúp"}],
+        [{"text": "⏱️ Bấm giờ Pomo"}, {"text": "🛵 Ca chạy mục tiêu"}],
+        [{"text": "🌙 Chốt ngày"}, {"text": "🧠 Trí nhớ AI"}, {"text": "📋 Menu trợ giúp"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
-    "input_field_placeholder": "Nhắn tâm sự với AI hoặc bấm nút lệnh bên dưới...",
+    "input_field_placeholder": "Nhắn chữ, gửi Voice 🎙️, gửi Ảnh bill 📸 hoặc bấm nút dưới...",
 }
 
 BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
+    {"command": "pomo", "description": "⏱️ Bấm giờ học Pomodoro / Học tự do ngay trên Telegram"},
     {"command": "lich", "description": "📅 Xem lịch học, ca làm & việc hôm nay"},
     {"command": "tuan", "description": "🗓️ Xem thời khóa biểu & lịch trình cả tuần"},
     {"command": "viec", "description": "✅ Xem & tick nhanh công việc cần làm hôm nay"},
-    {"command": "hu", "description": "🏺 Xem số dư các Hũ tài chính & Mục tiêu con"},
+    {"command": "thuchi", "description": "💸 Xem Số Tiền Hiện Có & thu - chi hôm nay"},
+    {"command": "hu", "description": "🏺 Xem các Hũ tiết kiệm & Mục tiêu con"},
     {"command": "cachay", "description": "🛵 Xem lịch các ca chạy / ca làm mục tiêu"},
-    {"command": "thuchi", "description": "💸 Xem tổng kết thu - chi trong ngày hôm nay"},
+    {"command": "chotngay", "description": "🌙 Tổng kết chốt ngày & dời việc chưa xong sang mai"},
+    {"command": "nho", "description": "🧠 Xem & quản lý các thói quen AI đang ghi nhớ về bạn"},
     {"command": "clear", "description": "🧹 Xóa lịch sử trò chuyện cũ để đổi chủ đề AI"},
     {"command": "help", "description": "📋 Mở bảng nút bấm & hướng dẫn nhanh"},
 ]
@@ -315,12 +320,25 @@ def _run_ai_conversation_worker(
     chat_id: str,
     user_text: str,
     update_id: Optional[int],
+    media_file_id: Optional[str] = None,
+    media_default_mime: str = "image/jpeg",
+    media_kind: Optional[str] = None,
 ) -> None:
-    """Chạy hội thoại AI với phiên DB độc lập để trả 200 OK tức thì cho Telegram Webhook."""
-    from app.services.telegram_ai_service import handle_natural_telegram_conversation
+    """Chạy hội thoại AI (hỗ trợ cả Text, Voice 🎙️ & Ảnh chụp bill 📸) với phiên DB độc lập."""
+    from app.services.telegram_ai_service import (
+        download_telegram_media_as_inline_part,
+        handle_natural_telegram_conversation,
+    )
 
     worker_db = SessionLocal()
     try:
+        media_part = None
+        if media_file_id:
+            media_part = download_telegram_media_as_inline_part(
+                token=token,
+                file_id=media_file_id,
+                default_mime=media_default_mime,
+            )
         user_obj = worker_db.query(User).filter(User.id == user_id).first() if user_id else None
         result = handle_natural_telegram_conversation(
             db=worker_db,
@@ -328,6 +346,8 @@ def _run_ai_conversation_worker(
             chat_id=chat_id,
             user_text=user_text,
             update_id=update_id,
+            media_part=media_part,
+            media_kind=media_kind,
         )
         if not result:
             return
@@ -380,6 +400,237 @@ def process_telegram_update_payload(
 
         if not token:
             return {"ok": True}
+
+        # Nút điều khiển phiên Pomodoro trên Telegram: pomo_finish_<id>, pomo_add15_<id>, pomo_cancel_<id>
+        pomo_cb = re.match(r"^pomo_(finish|add15|cancel)_(\d+)$", data)
+        if pomo_cb:
+            from app.services.telegram_ai_service import (
+                build_pomodoro_control_keyboard,
+                cancel_telegram_pomodoro_timer,
+                extend_telegram_pomodoro_timer,
+                finish_telegram_pomodoro_timer,
+                resolve_friendly_first_name,
+            )
+
+            p_act = pomo_cb.group(1)
+            tid = int(pomo_cb.group(2))
+            timer = (
+                db.query(TelegramPomodoroTimer)
+                .filter(TelegramPomodoroTimer.id == tid, TelegramPomodoroTimer.chat_id == chat_id)
+                .first()
+            )
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            friendly = resolve_friendly_first_name(user_obj)
+
+            if not timer or timer.status != "running":
+                answer_telegram_callback(token, cq_id, "Phiên Pomodoro này đã kết thúc trước đó rồi nha!")
+                return {"ok": True}
+
+            if p_act == "finish":
+                res = finish_telegram_pomodoro_timer(db, timer, early=True)
+                answer_telegram_callback(token, cq_id, f"Đã lưu +{res['minutes']} phút học lên Web!")
+                gid_code = timer.goal_id or 0
+                done_txt = (
+                    f"🎉 <b>ĐÃ HOÀN THÀNH & LƯU GIỜ HỌC LÊN WEB!</b>\n\n"
+                    f"• 📚 <b>Chủ đề:</b> {html.escape(timer.topic)}\n"
+                    f"• ⏱️ <b>Thời gian thực học:</b> +{res['minutes']} phút (<code>+{res['hours']}h</code>)\n"
+                    f"• 💎 <b>Cộng thưởng:</b> <code>+{res['pearls']} Ngọc Pha Lê</code> & cập nhật 🔥 Streak\n"
+                    f"• 📌 <b>Phân loại:</b> {html.escape(res['mode_tag'])}\n\n"
+                    f"<i>Nghỉ ngơi vài phút cho tỉnh táo nha {friendly}!</i>"
+                )
+                again_kb = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🔁 Bấm tiếp 25 phút", "callback_data": f"pomostart_25_{gid_code}"},
+                            {"text": "⚡ Bấm tiếp 45 phút", "callback_data": f"pomostart_45_{gid_code}"},
+                        ]
+                    ]
+                }
+                edit_telegram_msg(token, chat_id, message_id, done_txt, reply_markup=again_kb)
+                return {"ok": True}
+
+            if p_act == "add15":
+                extend_telegram_pomodoro_timer(db, timer, extra_minutes=15)
+                rem_mins = max(1, int(round((timer.ends_at - vn_now()).total_seconds() / 60)))
+                answer_telegram_callback(token, cq_id, "Đã cộng thêm +15 phút tập trung!")
+                ext_txt = (
+                    f"⏱️ <b>ĐANG BẤM GIỜ POMODORO (+15 PHÚT)</b>\n\n"
+                    f"• 📚 <b>Chủ đề:</b> {html.escape(timer.topic)}\n"
+                    f"• 🕒 <b>Tổng thời lượng:</b> {timer.duration_minutes} phút (còn ~{rem_mins} phút)\n"
+                    f"• 🔔 <b>Báo hết giờ lúc:</b> <code>{timer.ends_at.strftime('%H:%M')}</code>\n\n"
+                    f"<i>Đang vào guồng quá đỉnh luôn {friendly} ơi, chiến tiếp nào! 🔥</i>"
+                )
+                edit_telegram_msg(
+                    token,
+                    chat_id,
+                    message_id,
+                    ext_txt,
+                    reply_markup=build_pomodoro_control_keyboard(timer.id),
+                )
+                return {"ok": True}
+
+            if p_act == "cancel":
+                cancel_telegram_pomodoro_timer(db, timer)
+                answer_telegram_callback(token, cq_id, "Đã hủy phiên bấm giờ.")
+                edit_telegram_msg(
+                    token,
+                    chat_id,
+                    message_id,
+                    f"⏹️ Đã hủy phiên bấm giờ <b>{html.escape(timer.topic)}</b> (không ghi giờ lên Web).",
+                    reply_markup={"inline_keyboard": []},
+                )
+                return {"ok": True}
+
+        # Nút khởi động nhanh 1 chạm Pomodoro từ /pomo: pomostart_<minutes>_<goal_id_or_0>
+        pstart_cb = re.match(r"^pomostart_(\d+)_(\d+)$", data)
+        if pstart_cb:
+            from app.services.telegram_ai_service import (
+                build_pomodoro_control_keyboard,
+                resolve_friendly_first_name,
+                start_telegram_pomodoro_timer,
+            )
+
+            mins = int(pstart_cb.group(1))
+            gid = int(pstart_cb.group(2))
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            friendly = resolve_friendly_first_name(user_obj)
+            goal_row = db.query(StudyGoal).filter(StudyGoal.id == gid, StudyGoal.user_id == user_id).first() if gid > 0 else None
+            topic_name = goal_row.title if goal_row else "Học tự do / Môn ngoài mục tiêu lớn"
+            timer, matched_g = start_telegram_pomodoro_timer(
+                db=db,
+                user=user_obj,
+                chat_id=chat_id,
+                topic=topic_name,
+                duration_minutes=mins,
+                explicit_goal_id=gid,
+            )
+            answer_telegram_callback(token, cq_id, f"Bắt đầu bấm giờ {mins} phút!")
+            mode_line = f"🎯 Mục tiêu lớn: {html.escape(matched_g.title)}" if matched_g else "⚡ Học tự do (Không cộng nhầm vào Mục tiêu lớn)"
+            msg_txt = (
+                f"⏱️ <b>ĐỒNG HỒ POMODORO ĐANG CHẠY ({mins} PHÚT)!</b>\n\n"
+                f"• 📚 <b>Chủ đề:</b> {html.escape(timer.topic)}\n"
+                f"• 📌 <b>Chế độ:</b> {mode_line}\n"
+                f"• 🔔 <b>Tự động báo nghỉ lúc:</b> <code>{timer.ends_at.strftime('%H:%M')}</code>\n\n"
+                f"<i>Tập trung hết mình nha {friendly}! Hết giờ tui nhắn báo và cộng Ngọc Pha Lê lên Web liền! 💪</i>"
+            )
+            edit_telegram_msg(
+                token,
+                chat_id,
+                message_id,
+                msg_txt,
+                reply_markup=build_pomodoro_control_keyboard(timer.id),
+            )
+            return {"ok": True}
+
+        # Nút xóa ghi nhớ cá nhân của AI (/nho): delmem_<idx> hoặc clearmem
+        delmem_cb = re.match(r"^delmem_(\d+)$", data)
+        if delmem_cb:
+            from app.services.telegram_ai_service import delete_user_personal_memory_at
+
+            idx = int(delmem_cb.group(1))
+            removed = delete_user_personal_memory_at(db, user_id, idx)
+            answer_telegram_callback(
+                token,
+                cq_id,
+                f"Đã xóa ghi nhớ: {removed[:28]}..." if removed else "Mục này đã được xóa!",
+            )
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "nho", edit_message_id=message_id)
+            return {"ok": True}
+
+        if data == "clearmem":
+            from app.services.telegram_ai_service import clear_user_personal_memories
+
+            cnt = clear_user_personal_memories(db, user_id)
+            answer_telegram_callback(token, cq_id, f"Đã xóa sạch {cnt} ghi nhớ cá nhân!")
+            edit_telegram_msg(
+                token,
+                chat_id,
+                message_id,
+                "🧹 <b>Đã xóa toàn bộ ghi nhớ thói quen cá nhân cũ của AI!</b>\n<i>Từ giờ bạn tâm sự điều gì mới, AI sẽ học lại từ đầu nhé.</i>",
+                reply_markup={"inline_keyboard": []},
+            )
+            return {"ok": True}
+
+        # Nút tương tác bản tin Chốt Ngày 22:00: ev_rollover_<YYYY-MM-DD> | ev_doneall_<YYYY-MM-DD>
+        ev_cb = re.match(r"^ev_(rollover|doneall)_(\d{4}-\d{2}-\d{2})$", data)
+        if ev_cb:
+            from app.cache import invalidate_user_cache
+            from app.routers.focus.common import _normalize_task_title
+            from app.routers.focus.matrix import _sync_task_completion_clones
+            from app.services.telegram_ai_service import resolve_friendly_first_name
+
+            ev_act = ev_cb.group(1)
+            target_d = datetime.date.fromisoformat(ev_cb.group(2))
+            next_d = target_d + datetime.timedelta(days=1)
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            friendly = resolve_friendly_first_name(user_obj)
+
+            pending = (
+                db.query(DailyMatrixTask)
+                .filter(
+                    DailyMatrixTask.user_id == user_id if user_id else DailyMatrixTask.user_id.is_(None),
+                    DailyMatrixTask.date == target_d,
+                    DailyMatrixTask.is_completed == False,
+                )
+                .all()
+            )
+            if not pending:
+                answer_telegram_callback(token, cq_id, "Hôm nay không còn việc nào chưa xong đâu nha!")
+                return {"ok": True}
+
+            if ev_act == "rollover":
+                existing_next = (
+                    db.query(DailyMatrixTask)
+                    .filter(
+                        DailyMatrixTask.user_id == user_id if user_id else DailyMatrixTask.user_id.is_(None),
+                        DailyMatrixTask.date == next_d,
+                    )
+                    .all()
+                )
+                next_norms = {_normalize_task_title(x.title) for x in existing_next}
+                moved_titles = []
+                for pt in pending:
+                    moved_titles.append(pt.title)
+                    if _normalize_task_title(pt.title) in next_norms:
+                        db.delete(pt)
+                    else:
+                        pt.date = next_d
+                        pt.updated_at = datetime.datetime.utcnow()
+                db.commit()
+                invalidate_user_cache(user_obj)
+                answer_telegram_callback(token, cq_id, f"Đã dời {len(moved_titles)} việc sang ngày mai!")
+                items_str = "\n".join(f"  • {html.escape(tt)}" for tt in moved_titles[:8])
+                edit_telegram_msg(
+                    token,
+                    chat_id,
+                    message_id,
+                    f"➡️ <b>Đã dời gọn {len(moved_titles)} việc chưa xong sang ngày mai ({next_d.strftime('%d/%m/%Y')}) trên Web!</b>\n\n"
+                    f"{items_str}\n\n"
+                    f"<i>Giờ nghỉ ngơi ngủ thật ngon nha {friendly}, mai dậy mình chiến tiếp! 🌙</i>",
+                    reply_markup={"inline_keyboard": []},
+                )
+                return {"ok": True}
+
+            if ev_act == "doneall":
+                done_titles = []
+                for pt in pending:
+                    pt.is_completed = True
+                    pt.completed_at = datetime.datetime.utcnow()
+                    pt.updated_at = datetime.datetime.utcnow()
+                    _sync_task_completion_clones(db, pt, user_obj)
+                    done_titles.append(pt.title)
+                db.commit()
+                invalidate_user_cache(user_obj)
+                answer_telegram_callback(token, cq_id, f"Đã đánh dấu xong cả {len(done_titles)} việc!")
+                edit_telegram_msg(
+                    token,
+                    chat_id,
+                    message_id,
+                    f"🎉 <b>Quá đỉnh {friendly} ơi! Đã đánh dấu hoàn thành trọn vẹn cả {len(done_titles)} việc hôm nay trên Web!</b>\n\n"
+                    f"<i>Chúc {friendly} một buổi tối thư giãn và ngủ thật ngon nhé! 🌙✨</i>",
+                    reply_markup={"inline_keyboard": []},
+                )
+                return {"ok": True}
 
         # Nút bấm nhanh từ Menu Inline: cmd_lich, cmd_tuan, cmd_viec, cmd_hu, cmd_cachay, cmd_thuchi
         if data.startswith("cmd_"):
@@ -450,7 +701,7 @@ def process_telegram_update_payload(
                     return {"ok": True}
                 executed = []
                 for prop in meta.get("proposals") or []:
-                    res_exec = execute_single_ai_action(db, user_obj, prop)
+                    res_exec = execute_single_ai_action(db, user_obj, prop, chat_id=chat_id)
                     if res_exec:
                         executed.append(res_exec)
                 chat_row.action_meta = json.dumps({"mode": "EXECUTED", "items": executed}, ensure_ascii=False)
@@ -723,39 +974,86 @@ def process_telegram_update_payload(
 
         return {"ok": True}
 
-    # 2. XỬ LÝ KHI NGƯỜI DÙNG NHẮN TIN VĂN BẢN HOẶC BẤM NÚT BÀN PHÍM DƯỚI
+    # 2. XỬ LÝ KHI NGƯỜI DÙNG NHẮN TIN VĂN BẢN, VOICE 🎙️, ẢNH 📸 HOẶC BẤM NÚT BÀN PHÍM DƯỚI
     if "message" in body:
         msg = body["message"]
         chat_id = str(msg.get("chat", {}).get("id", ""))
-        text = msg.get("text", "").strip()
+        text = (msg.get("text") or "").strip()
+        caption = (msg.get("caption") or "").strip()
+        voice_obj = msg.get("voice") or msg.get("audio")
+        photos = msg.get("photo") or []
 
         setting = _resolve_setting_for_chat_id(db, chat_id)
         token = setting.telegram_bot_token if setting else None
         user_id = setting.user_id if setting else None
 
-        if not token or not text:
+        if not token:
+            return {"ok": True}
+
+        # Nếu là tin nhắn Voice 🎙️ hoặc Ảnh chụp chuyển khoản/hóa đơn/lịch 📸 -> chuyển thẳng cho Gemini 2.5 Flash đa phương thức!
+        if not text and (voice_obj or photos):
+            media_kind = "voice" if voice_obj else "photo"
+            if voice_obj:
+                media_fid = voice_obj.get("file_id")
+                default_mime = voice_obj.get("mime_type") or "audio/ogg"
+            else:
+                best_photo = photos[-1] if isinstance(photos, list) and photos else {}
+                media_fid = best_photo.get("file_id")
+                default_mime = "image/jpeg"
+
+            if media_fid:
+                send_telegram_chat_action(token, chat_id, action="typing")
+                if background_tasks is not None:
+                    background_tasks.add_task(
+                        _run_ai_conversation_worker,
+                        user_id,
+                        token,
+                        chat_id,
+                        caption,
+                        update_id,
+                        media_fid,
+                        default_mime,
+                        media_kind,
+                    )
+                else:
+                    _run_ai_conversation_worker(
+                        user_id,
+                        token,
+                        chat_id,
+                        caption,
+                        update_id,
+                        media_file_id=media_fid,
+                        media_default_mime=default_mime,
+                        media_kind=media_kind,
+                    )
+            return {"ok": True}
+
+        if not text:
             return {"ok": True}
 
         text_lower = text.lower()
         # Chuẩn hóa lệnh nếu có hậu tố @bot_username (VD: /lich@my_bot -> /lich)
-        if text_lower.startswith("/") and "@" in text_lower:
-            text_lower = text_lower.split("@", 1)[0]
+        if text_lower.startswith("/"):
+            first_tok = text_lower.split()[0]
+            if "@" in first_tok:
+                clean_first = first_tok.split("@", 1)[0]
+                text_lower = clean_first + text_lower[len(first_tok):]
 
         user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
         from app.services.telegram_ai_service import resolve_friendly_first_name
         friendly_name = resolve_friendly_first_name(user_obj)
 
         # Lệnh /start, /help hoặc bấm nút "📋 Menu trợ giúp"
-        if text_lower in ["/start", "/help", "tro giup", "menu", "📋 menu trợ giúp"]:
+        if text_lower in ["/start", "/help", "tro giup", "menu", "📋 menu trợ giúp", "📋 trợ giúp"]:
             help_msg = (
                 f"👋 <b>Chào {friendly_name}! Tui là người bạn đồng hành AI cá nhân của {friendly_name} đây!</b>\n\n"
-                f"💬 <b>Cứ nhắn tâm sự, than vãn hoặc hỏi tự do y như chat với Gemini / ChatGPT:</b>\n"
-                f"• <i>\"Nay mệt rã rời chả muốn học, gỡ lịch giúp tui với...\"</i>\n"
-                f"• <i>\"Nay tui tiêu 100k uống nước 50k cho hộp cóc\"</i>\n"
-                f"• <i>\"Tối nay nhắc tui ôn bài, còn việc nặng dời sang mai nhé\"</i>\n\n"
-                f"👇 <b>Hoặc chạm 1 phát vào các nút bên dưới để xem hồ sơ thật 100% của {friendly_name}:</b>\n"
-                f"• <b>📅 Lịch hôm nay</b> / <b>🗓️ Lịch cả tuần</b> / <b>✅ Việc cần làm</b>\n"
-                f"• <b>🏺 Hũ tài chính</b> / <b>🛵 Ca chạy mục tiêu</b> / <b>💸 Thu chi hôm nay</b>"
+                f"💬 <b>Nhắn chữ, gửi Voice 🎙️ hoặc chụp Ảnh bill chuyển khoản 📸 tự nhiên như chat với bạn thân:</b>\n"
+                f"• 🎙️ <i>Giữ mic nói: \"Nay chạy ship được 320k, ăn bún hết 40k nha\"</i>\n"
+                f"• 📸 <i>Gửi ảnh màn hình chuyển khoản ngân hàng / MoMo để tui tự đọc số tiền & ghi sổ</i>\n"
+                f"• ⏱️ <i>\"Bắt đầu học Thương mại điện tử 45 phút nhé\" (hỗ trợ cả Học tự do ngoài Mục tiêu lớn!)</i>\n\n"
+                f"👇 <b>Hoặc chạm 1 phát vào các nút bên dưới:</b>\n"
+                f"• <b>⏱️ Bấm giờ Pomo</b> (<code>/pomo</code>) | <b>🌙 Chốt ngày</b> (<code>/chotngay</code>) | <b>🧠 Trí nhớ AI</b> (<code>/nho</code>)\n"
+                f"• <b>📅 Lịch hôm nay</b> | <b>💸 Thu chi hôm nay</b> | <b>🏺 Hũ tài chính</b> | <b>🛵 Ca chạy</b>"
             )
             send_telegram_interactive_msg(token, chat_id, help_msg, reply_markup=MAIN_REPLY_KEYBOARD)
             return {"ok": True}
@@ -795,6 +1093,68 @@ def process_telegram_update_payload(
 
         if text_lower in ["/thuchi", "thu chi", "💸 thu chi hôm nay"]:
             _dispatch_quick_view_command(db, token, chat_id, user_id, "thuchi")
+            return {"ok": True}
+
+        if text_lower in ["/chotngay", "chốt ngày", "chot ngay", "🌙 chốt ngày"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "chotngay")
+            return {"ok": True}
+
+        if text_lower == "/nho" or text_lower in ["🧠 trí nhớ ai", "trí nhớ ai"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "nho")
+            return {"ok": True}
+
+        if text_lower.startswith("/nho "):
+            from app.services.telegram_ai_service import save_user_personal_memory
+
+            arg_raw = text[4:].strip()
+            arg_clean = re.sub(r"^(?:thêm|them|add)\s+", "", arg_raw, flags=re.IGNORECASE).strip()
+            if arg_clean and user_id:
+                save_user_personal_memory(db, user_id, arg_clean)
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "nho")
+            return {"ok": True}
+
+        if text_lower in ["/pomo", "pomo", "⏱️ bấm giờ pomo"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "pomo")
+            return {"ok": True}
+
+        if text_lower.startswith("/pomo "):
+            from app.services.telegram_ai_service import (
+                build_pomodoro_control_keyboard,
+                start_telegram_pomodoro_timer,
+            )
+
+            p_arg = text[5:].strip()
+            m_lead = re.match(r"^(\d+)\s*(?:p|phút|phut|m)?\s*(.*)$", p_arg, flags=re.IGNORECASE)
+            m_tail = re.match(r"^(.*?)\s+(\d+)\s*(?:p|phút|phut|m)?$", p_arg, flags=re.IGNORECASE)
+            mins = 25
+            topic_str = p_arg
+            if m_lead:
+                mins = int(m_lead.group(1))
+                topic_str = m_lead.group(2).strip() or "Phiên học tập trung"
+            elif m_tail and m_tail.group(1).strip():
+                topic_str = m_tail.group(1).strip()
+                mins = int(m_tail.group(2))
+            timer, matched_g = start_telegram_pomodoro_timer(
+                db=db,
+                user=user_obj,
+                chat_id=chat_id,
+                topic=topic_str,
+                duration_minutes=mins,
+            )
+            mode_line = f"🎯 Mục tiêu lớn: {html.escape(matched_g.title)}" if matched_g else "⚡ Học tự do (Không cộng nhầm vào Mục tiêu lớn)"
+            msg_txt = (
+                f"⏱️ <b>ĐỒNG HỒ POMODORO ĐANG CHẠY ({timer.duration_minutes} PHÚT)!</b>\n\n"
+                f"• 📚 <b>Chủ đề:</b> {html.escape(timer.topic)}\n"
+                f"• 📌 <b>Chế độ:</b> {mode_line}\n"
+                f"• 🔔 <b>Tự động báo nghỉ lúc:</b> <code>{timer.ends_at.strftime('%H:%M')}</code>\n\n"
+                f"<i>Cố lên {friendly_name}! Khi hết giờ tui sẽ tự nhắn báo nghỉ giải lao & cộng Ngọc Pha Lê lên Web nha! 🔥</i>"
+            )
+            send_telegram_interactive_msg(
+                token,
+                chat_id,
+                msg_txt,
+                reply_markup=build_pomodoro_control_keyboard(timer.id),
+            )
             return {"ok": True}
 
         # Lệnh gõ tắt nhanh chi tiêu ở đầu câu: e.g. "chi 50k an trua", "tieu 40k xang"
@@ -1152,6 +1512,96 @@ def _dispatch_quick_view_command(
         _deliver("\n".join(lines))
         return
 
+    if cmd_key == "pomo":
+        from app.services.telegram_ai_service import build_pomodoro_control_keyboard
+
+        running = (
+            db.query(TelegramPomodoroTimer)
+            .filter(TelegramPomodoroTimer.chat_id == chat_id, TelegramPomodoroTimer.status == "running")
+            .order_by(TelegramPomodoroTimer.id.desc())
+            .first()
+        )
+        if running:
+            rem_mins = max(1, int(round((running.ends_at - vn_now()).total_seconds() / 60)))
+            txt = (
+                f"⏱️ <b>PHIÊN POMODORO ĐANG CHẠY TRÊN TELEGRAM:</b>\n\n"
+                f"• 📚 <b>Chủ đề:</b> {html.escape(running.topic)}\n"
+                f"• ⏳ <b>Thời gian còn lại:</b> khoảng <code>{rem_mins} phút</code> / {running.duration_minutes} phút\n"
+                f"• 🔔 <b>Báo hết giờ lúc:</b> <code>{running.ends_at.strftime('%H:%M')}</code>"
+            )
+            _deliver(txt, inline_kb=build_pomodoro_control_keyboard(running.id))
+            return
+
+        goals = (
+            db.query(StudyGoal)
+            .filter(StudyGoal.user_id == user_id, StudyGoal.is_completed == False)
+            .order_by(StudyGoal.id.asc())
+            .limit(4)
+            .all()
+            if user_id
+            else []
+        )
+        kb_rows: List[List[Dict[str, str]]] = [
+            [
+                {"text": "⚡ Học tự do 25p (Môn khác)", "callback_data": "pomostart_25_0"},
+                {"text": "⚡ Học tự do 45p (Môn khác)", "callback_data": "pomostart_45_0"},
+            ]
+        ]
+        for g in goals:
+            short_t = g.title[:20]
+            kb_rows.append(
+                [
+                    {"text": f"🎯 {short_t} (25p)", "callback_data": f"pomostart_25_{g.id}"},
+                    {"text": f"🎯 {short_t} (45p)", "callback_data": f"pomostart_45_{g.id}"},
+                ]
+            )
+        txt = (
+            "⏱️ <b>BẤM GIỜ HỌC POMODORO TRỰC TIẾP TRÊN TELEGRAM</b>\n\n"
+            "• Chọn nhanh 1 nút bên dưới (hoặc nhắn tự nhiên kiểu: <i>\"Bắt đầu học Thương mại điện tử 45 phút nhé\"</i>).\n"
+            "• Chế độ <b>⚡ Học tự do</b> giúp bạn học bất kỳ môn nào trên trường mà vẫn nhận đủ 💎 <b>Ngọc Pha Lê</b> & 🔥 <b>Streak</b>, không bị cộng nhầm giờ vào Mục tiêu lớn!"
+        )
+        _deliver(txt, inline_kb={"inline_keyboard": kb_rows})
+        return
+
+    if cmd_key == "nho":
+        from app.services.telegram_ai_service import list_user_personal_memories, resolve_friendly_first_name
+
+        user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+        friendly = resolve_friendly_first_name(user_obj)
+        mems = list_user_personal_memories(db, user_id)
+        lines = [f"🧠 <b>TRÍ NHỚ CÁ NHÂN HÓA AI ĐANG NHỚ VỀ {friendly.upper()}:</b>\n"]
+        kb_rows = []
+        if mems:
+            for idx, m_txt in enumerate(mems):
+                lines.append(f"<b>{idx + 1}.</b> {html.escape(m_txt)}")
+            lines.append(
+                "\n💡 <i>Bạn có thể gõ <code>/nho thêm &lt;thói quen mới&gt;</code> để dạy thêm cho AI, hoặc bấm nút bên dưới để xóa điều không còn đúng nữa:</i>"
+            )
+            row_buf: List[Dict[str, str]] = []
+            for idx in range(len(mems)):
+                row_buf.append({"text": f"🗑️ Xóa #{idx + 1}", "callback_data": f"delmem_{idx}"})
+                if len(row_buf) == 3:
+                    kb_rows.append(row_buf)
+                    row_buf = []
+            if row_buf:
+                kb_rows.append(row_buf)
+            kb_rows.append([{"text": "🧹 Xóa toàn bộ ghi nhớ cá nhân", "callback_data": "clearmem"}])
+        else:
+            lines.append(
+                f"Hiện chưa có ghi nhớ cố định nào được lưu.\n\n"
+                f"💡 <i>Khi {friendly} tâm sự về giờ học quen thuộc, công việc làm thêm, thói quen sinh hoạt... AI sẽ tự động ghi nhớ vào đây (hoặc gõ <code>/nho thêm Mình hay học khuya 22h-24h</code>)!</i>"
+            )
+        _deliver("\n".join(lines), inline_kb={"inline_keyboard": kb_rows} if kb_rows else None)
+        return
+
+    if cmd_key == "chotngay":
+        from app.services.telegram_ai_service import build_interactive_evening_checkin_payload
+
+        user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+        ev_html, ev_kb = build_interactive_evening_checkin_payload(db, user_obj)
+        _deliver(ev_html, inline_kb=ev_kb)
+        return
+
 
 def get_telegram_webhook_info_raw(token: str) -> Dict[str, Any]:
     api_url = f"https://api.telegram.org/bot{token.strip()}/getWebhookInfo"
@@ -1173,7 +1623,7 @@ def delete_telegram_webhook_for_token(token: str, drop_pending: bool = False) ->
 
 
 def is_remote_ai_backend_ready(base_url: str) -> bool:
-    """Kiểm tra server Cloud đích đã lên bản build AI đồng bộ Web >= 3.6.0 và có sẵn GEMINI_API_KEY chưa."""
+    """Kiểm tra server Cloud đích đã lên bản build AI đa phương thức & Pomo >= 3.7.0 và có sẵn GEMINI_API_KEY chưa."""
     health_url = f"{base_url.rstrip('/')}/api/health"
     try:
         req = urllib.request.Request(health_url)
@@ -1182,7 +1632,7 @@ def is_remote_ai_backend_ready(base_url: str) -> bool:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
             ver = str((data or {}).get("version") or "")
-            return ver >= "3.6.0" and bool((data or {}).get("ai_ready"))
+            return ver >= "3.7.0" and bool((data or {}).get("ai_ready"))
     except Exception:
         return False
 

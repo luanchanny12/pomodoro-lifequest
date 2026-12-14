@@ -9,6 +9,7 @@ interface ManualLogModalProps {
   onClose: () => void
   goals: StudyGoal[]
   selectedGoalId?: number | null
+  defaultFreeStudy?: boolean
   onSuccess: (newCurrentHours: number, isCompleted: boolean, goalTitle: string) => void
 }
 
@@ -19,9 +20,12 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
   onClose,
   goals,
   selectedGoalId,
+  defaultFreeStudy = false,
   onSuccess,
 }) => {
-  const [goalId, setGoalId] = useState<number | ''>(selectedGoalId || (goals[0]?.id ?? ''))
+  const [goalId, setGoalId] = useState<number | 'free'>(
+    defaultFreeStudy ? 'free' : selectedGoalId || (goals[0]?.id ?? 'free')
+  )
   const [minutes, setMinutes] = useState<number>(30)
   const [sessionDate, setSessionDate] = useState<string>(format(new Date(), 'yyyy-MM-dd'))
   const [topicNote, setTopicNote] = useState<string>('')
@@ -30,15 +34,15 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
   const prevIsOpenRef = React.useRef(isOpen)
   React.useEffect(() => {
     if (isOpen && !prevIsOpenRef.current) {
-      setGoalId(selectedGoalId || (goals[0]?.id ?? ''))
+      setGoalId(defaultFreeStudy ? 'free' : selectedGoalId || (goals[0]?.id ?? 'free'))
       setSessionDate(format(new Date(), 'yyyy-MM-dd'))
     }
     prevIsOpenRef.current = isOpen
-  }, [isOpen, selectedGoalId, goals])
+  }, [isOpen, selectedGoalId, goals, defaultFreeStudy])
 
   if (!isOpen) return null
 
-  const selectedGoal = goals.find((g) => g.id === Number(goalId))
+  const selectedGoal = goalId === 'free' ? undefined : goals.find((g) => g.id === Number(goalId))
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -60,10 +64,11 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
     try {
       setIsSubmitting(true)
       const res = await focusService.createSession({
-        goal_id: goalId ? Number(goalId) : null,
+        goal_id: goalId === 'free' ? null : Number(goalId),
         duration_minutes: minutes,
         session_date: sessionDate,
-        topic_note: topicNote.trim(),
+        topic_note:
+          topicNote.trim() || (goalId === 'free' ? '⚡ Học tự do / Môn ngoài mục tiêu' : ''),
         source: 'manual',
       })
 
@@ -126,13 +131,17 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
             </label>
             <select
               value={goalId}
-              onChange={(e) => setGoalId(e.target.value ? Number(e.target.value) : '')}
-              className="w-full px-3.5 py-2.5 bg-[#14171E] border border-white/10 rounded-xl text-white text-sm focus:outline-none focus:border-red-500/60"
+              onChange={(e) =>
+                setGoalId(e.target.value === 'free' ? 'free' : Number(e.target.value))
+              }
+              className="w-full px-3.5 py-2.5 bg-[#14171E] border border-white/10 rounded-xl text-white text-sm focus:outline-none focus:border-cyan-500/60"
             >
-              {goals.length === 0 && <option value="">Chưa có mục tiêu nào</option>}
+              <option value="free">
+                ⚡ Học tự do / Môn ngoài mục tiêu lớn (Không cộng vào mục tiêu lớn)
+              </option>
               {goals.map((g) => (
                 <option key={g.id} value={g.id}>
-                  {g.title} ({g.current_hours} / {g.target_hours} giờ)
+                  🎯 {g.title} ({g.current_hours} / {g.target_hours} giờ)
                   {g.is_completed ? ' - [ĐÃ XONG]' : ''}
                 </option>
               ))}

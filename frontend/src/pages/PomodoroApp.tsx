@@ -45,6 +45,7 @@ import {
   AlertCircle,
   Wallet,
   Coins,
+  Zap,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { format } from 'date-fns'
@@ -382,9 +383,13 @@ const SessionLogRowItem = React.memo(function SessionLogRowItem({
           </span>
         </div>
 
-        {session.goal_title && (
+        {session.goal_title ? (
           <div className="text-white/90 font-medium">
             🎯 Mục tiêu: {session.goal_title}
+          </div>
+        ) : (
+          <div className="text-cyan-300 font-medium">
+            ⚡ Học tự do / Môn ngoài mục tiêu lớn
           </div>
         )}
 
@@ -573,6 +578,7 @@ interface TimerHeadSyncProps {
   mode: TimerMode
   goals: StudyGoal[]
   selectedGoalId: number | null
+  isFreeStudyMode?: boolean
   settings: PomodoroSettings
   sessionNote: string
   isRunning: boolean
@@ -582,6 +588,7 @@ const TimerHeadSync: React.FC<TimerHeadSyncProps> = ({
   mode,
   goals,
   selectedGoalId,
+  isFreeStudyMode = false,
   settings,
   sessionNote,
   isRunning,
@@ -594,12 +601,16 @@ const TimerHeadSync: React.FC<TimerHeadSyncProps> = ({
     const secs = timeLeft % 60
     const timeStr = `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
 
-    const activeGoal = goals.find((g) => g.id === selectedGoalId)
-    const goalTitle = activeGoal ? activeGoal.title : 'Học tập'
+    const activeGoal = isFreeStudyMode ? undefined : goals.find((g) => g.id === selectedGoalId)
+    const goalTitle = isFreeStudyMode
+      ? (sessionNote.trim() || 'Học tự do')
+      : activeGoal
+      ? activeGoal.title
+      : 'Học tập'
     const modeLabel = mode === 'pomodoro' ? 'Pomodoro' : 'Nghỉ ngơi'
 
     document.title = `${timeStr} - ${goalTitle} (${modeLabel})`
-  }, [timeLeft, mode, goals, selectedGoalId])
+  }, [timeLeft, mode, goals, selectedGoalId, isFreeStudyMode, sessionNote])
 
   // Sync Picture-in-Picture Floating Window
   useEffect(() => {
@@ -607,8 +618,12 @@ const TimerHeadSync: React.FC<TimerHeadSyncProps> = ({
       const mins = Math.floor(timeLeft / 60)
       const secs = timeLeft % 60
       const timeStr = `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
-      const activeGoal = goals.find((g) => g.id === selectedGoalId)
-      const goalTitle = activeGoal ? activeGoal.title : 'Học tập'
+      const activeGoal = isFreeStudyMode ? undefined : goals.find((g) => g.id === selectedGoalId)
+      const goalTitle = isFreeStudyMode
+        ? (sessionNote.trim() || 'Học tự do')
+        : activeGoal
+        ? activeGoal.title
+        : 'Học tập'
       const totalSecs = (mode === 'pomodoro' ? settings.focusMinutes : mode === 'shortBreak' ? settings.shortBreakMinutes : settings.longBreakMinutes) * 60
       const progressPercent = totalSecs > 0 ? ((totalSecs - timeLeft) / totalSecs) * 100 : 0
 
@@ -620,7 +635,7 @@ const TimerHeadSync: React.FC<TimerHeadSyncProps> = ({
         isRunning,
       })
     }
-  }, [timeLeft, mode, isRunning, goals, selectedGoalId, sessionNote, settings])
+  }, [timeLeft, mode, isRunning, goals, selectedGoalId, isFreeStudyMode, sessionNote, settings])
 
   return null
 }
@@ -637,7 +652,7 @@ const MiniMobileTimerPill: React.FC<{
   const timeStr = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
 
   return (
-    <div className="md:hidden mb-3 rounded-2xl bg-black/80 backdrop-blur-xl border border-white/15 px-3.5 py-2 flex items-center justify-between gap-2 shadow-lg">
+    <div className="mb-3 rounded-2xl bg-black/80 backdrop-blur-xl border border-white/15 px-3.5 py-2 flex items-center justify-between gap-2 shadow-lg">
       <button
         type="button"
         onClick={onBackToPomodoro}
@@ -827,6 +842,15 @@ export default function PomodoroApp() {
     refetchOnWindowFocus: true,
     refetchInterval: liveSyncInterval,
   })
+  const schoolSchedulesQuery = useQuery({
+    queryKey: ['focus', focusKey, 'school-schedules'],
+    queryFn: () =>
+      typeof focusService.getSchoolSchedules === 'function'
+        ? focusService.getSchoolSchedules()
+        : Promise.resolve([]),
+    enabled: !!currentUser,
+    staleTime: 60000,
+  })
 
   const goals = useMemo<StudyGoal[]>(() => goalsQuery.data ?? [], [goalsQuery.data])
   const matrixTasks = useMemo(() => matrixQuery.data ?? [], [matrixQuery.data])
@@ -851,11 +875,34 @@ export default function PomodoroApp() {
   const selectedGoalIdRef = useRef<number | null>(selectedGoalId)
   selectedGoalIdRef.current = selectedGoalId
 
+  const [isFreeStudyMode, setIsFreeStudyMode] = useState<boolean>(false)
+  const isFreeStudyModeRef = useRef<boolean>(isFreeStudyMode)
+  isFreeStudyModeRef.current = isFreeStudyMode
+
   const [sessionNote, setSessionNote] = useState<string>('')
   const sessionNoteRef = useRef<string>(sessionNote)
   sessionNoteRef.current = sessionNote
 
   const sessions = useMemo<StudySessionLog[]>(() => sessionsQuery.data ?? [], [sessionsQuery.data])
+  const schoolSubjectSuggestions = useMemo<string[]>(() => {
+    const set = new Set<string>()
+    const rawSchedules = schoolSchedulesQuery.data
+    if (Array.isArray(rawSchedules)) {
+      for (const item of rawSchedules) {
+        const name = item?.course_name?.trim()
+        if (name) set.add(name)
+      }
+    }
+    for (const s of sessions) {
+      if (!s.goal_id && s.topic_note) {
+        const cleaned = s.topic_note.replace(/^⚡\s*(Học tự do:\s*)?/i, '').trim()
+        if (cleaned && cleaned !== 'Phiên học tự do' && cleaned !== 'Phiên học Pomodoro') {
+          set.add(cleaned)
+        }
+      }
+    }
+    return Array.from(set).slice(0, 8)
+  }, [schoolSchedulesQuery.data, sessions])
   const stats = useMemo<FocusStats | null>(() => statsQuery.data ?? null, [statsQuery.data])
   const availablePearls = rewardsQuery.data?.balance.available_pearls ?? 0
   const [goalFilter, setGoalFilter] = useState<'all' | 'active' | 'completed'>('all')
@@ -1195,7 +1242,13 @@ export default function PomodoroApp() {
   }, [])
 
   // Stable memoized callbacks for modals and panels
-  const handleSelectGoal = useCallback((id: number | null) => setSelectedGoalId(id), [])
+  const handleSelectGoal = useCallback((id: number | null) => {
+    setIsFreeStudyMode(false)
+    setSelectedGoalId(id)
+  }, [])
+  const handleToggleFreeStudyMode = useCallback((free: boolean) => {
+    setIsFreeStudyMode(free)
+  }, [])
   const handleOpenManualModal = useCallback(() => setIsManualModalOpen(true), [])
   const handleOpenGoalModal = useCallback(() => {
     setGoalToEdit(null)
@@ -1223,18 +1276,23 @@ export default function PomodoroApp() {
   }, [])
   const handleOpenNotificationModal = useCallback(() => setIsNotificationModalOpen(true), [])
   const handleStartPomodoroFromDeadline = useCallback((goalId: number) => {
+    setIsFreeStudyMode(false)
     setSelectedGoalId(goalId)
+    setMobileSection('pomodoro')
     if (typeof window !== 'undefined') {
       document.getElementById('pomodoro-timer-top')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
   }, [])
 
   const handleStartMatrixPomodoro = useCallback((goalId?: number, taskTitle?: string) => {
+    setMobileSection('pomodoro')
     if (goalId) {
+      setIsFreeStudyMode(false)
       setSelectedGoalId(goalId)
       const g = goals.find((item) => item.id === goalId)
       if (g) setSessionNote(taskTitle || g.title)
     } else if (taskTitle) {
+      setIsFreeStudyMode(true)
       setSessionNote(taskTitle)
     }
     window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -1246,7 +1304,9 @@ export default function PomodoroApp() {
 
   const handleAIBuddyAction = useCallback((actionType: string, target?: string, goalId?: number) => {
     if (actionType === 'start_pomodoro') {
+      setMobileSection('pomodoro')
       if (goalId) {
+        setIsFreeStudyMode(false)
         setSelectedGoalId(goalId)
         const g = goals.find((item) => item.id === goalId)
         if (g) setSessionNote(g.title)
@@ -1256,10 +1316,17 @@ export default function PomodoroApp() {
         handleStartPause()
       }
     } else if (actionType === 'open_matrix' || actionType === 'plan_tomorrow') {
+      setMobileSection('pomodoro')
       setActiveTab('matrix')
       window.scrollTo({ top: 400, behavior: 'smooth' })
     } else if (actionType === 'navigate_tab' && target) {
-      setActiveTab(target as any)
+      if (target === 'cashflow' || target === 'today' || target === 'jars') {
+        setMobileSection(target)
+        setActiveTab(target)
+      } else {
+        setMobileSection('pomodoro')
+        setActiveTab(target as MainFlatTab)
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' })
     }
   }, [goals])
@@ -1363,11 +1430,18 @@ export default function PomodoroApp() {
     }
 
     if (mode === 'pomodoro') {
-      // Xác định mục tiêu chính xác: ưu tiên selectedGoalId, sau đó activeGoal, cuối cùng goals[0]
-      const effectiveGoalId = selectedGoalId || activeGoal?.id || (goals.length > 0 ? goals[0].id : null)
-      const targetGoal = goals.find((g) => g.id === effectiveGoalId) || activeGoal
+      // Nếu bật Học tự do (môn ngẫu nhiên ngoài mục tiêu lớn) -> goal_id = null, không cộng dồn vào Mục tiêu lớn
+      const isFreeStudy = isFreeStudyModeRef.current
+      const effectiveGoalId = isFreeStudy
+        ? null
+        : (selectedGoalId || activeGoal?.id || (goals.length > 0 ? goals[0].id : null))
+      const targetGoal = isFreeStudy
+        ? null
+        : (goals.find((g) => g.id === effectiveGoalId) || activeGoal)
 
-      notificationManager.notifyPomodoroEnd(targetGoal?.title)
+      notificationManager.notifyPomodoroEnd(
+        isFreeStudy ? (sessionNote.trim() || 'Phiên học tự do') : targetGoal?.title
+      )
       notificationManager.recordActivity()
 
       if (!currentUser) {
@@ -1380,7 +1454,9 @@ export default function PomodoroApp() {
             goal_id: effectiveGoalId,
             duration_minutes: durationMins,
             session_date: format(new Date(), 'yyyy-MM-dd'),
-            topic_note: sessionNote.trim() || 'Phiên học Pomodoro',
+            topic_note:
+              sessionNote.trim() ||
+              (isFreeStudy ? '⚡ Phiên học tự do / Môn khác' : 'Phiên học Pomodoro'),
             source: 'pomodoro',
           })
 
@@ -1482,10 +1558,17 @@ export default function PomodoroApp() {
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
   }
 
-  // Active Goal
+  // Active Goal & Effective Timer Display Title
   const activeGoal = useMemo(() => {
     return goals.find((g) => g.id === selectedGoalId) || goals[0] || null
   }, [goals, selectedGoalId])
+
+  const effectiveTimerGoalTitle = useMemo(() => {
+    if (isFreeStudyMode) {
+      return sessionNote.trim() ? `⚡ ${sessionNote.trim()}` : '⚡ Học tự do / Môn khác'
+    }
+    return activeGoal?.title
+  }, [isFreeStudyMode, sessionNote, activeGoal])
 
   // Filtered Goals
   const filteredGoals = useMemo(() => {
@@ -1495,6 +1578,7 @@ export default function PomodoroApp() {
   }, [goals, goalFilter])
 
   const handleRecordHours = useCallback((id: number) => {
+    setIsFreeStudyMode(false)
     setSelectedGoalId(id)
     setIsManualModalOpen(true)
   }, [])
@@ -1564,11 +1648,7 @@ export default function PomodoroApp() {
           setMobileSection('jars')
         }
       })
-      if (typeof window !== 'undefined' && window.innerWidth >= 768) {
-        setTimeout(() => {
-          flatTabsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-        }, 60)
-      } else if (typeof window !== 'undefined') {
+      if (typeof window !== 'undefined') {
         window.scrollTo({ top: 0, behavior: 'smooth' })
       }
     },
@@ -1585,6 +1665,10 @@ export default function PomodoroApp() {
         setActiveTab('jars')
       } else if (sec === 'goals') {
         setActiveTab('goals')
+      } else if (sec === 'pomodoro') {
+        setActiveTab((prev) =>
+          prev === 'cashflow' || prev === 'today' || prev === 'jars' ? 'goals' : prev
+        )
       }
     })
     if (typeof window !== 'undefined') {
@@ -1602,6 +1686,7 @@ export default function PomodoroApp() {
         mode={mode}
         goals={goals}
         selectedGoalId={selectedGoalId}
+        isFreeStudyMode={isFreeStudyMode}
         settings={settings}
         sessionNote={sessionNote}
         isRunning={isRunning}
@@ -1888,140 +1973,56 @@ export default function PomodoroApp() {
       </header>
 
       {/* ── MAIN CONTENT CONTAINER ── */}
-      <main id="pomodoro-timer-top" className="max-w-6xl mx-auto px-4 pt-4 sm:pt-6 pb-24 md:pb-16 relative z-10">
-        {/* Thanh Đồng Hồ Mini trên điện thoại khi đang xem Thu-Chi / Lịch & Việc / Hũ */}
-        {mobileSection !== 'pomodoro' && (
-          <MiniMobileTimerPill
-            isRunning={isRunning}
-            activeGoalTitle={activeGoal?.title}
-            onToggleStartPause={handleStartPause}
-            onBackToPomodoro={() => handleMobileNavSelect('pomodoro')}
-          />
-        )}
-
-        {/* Khối Pomodoro chính: luôn hiển thị trên Máy tính, và là màn hình mở đầu mặc định trên Điện thoại */}
-        <div className={mobileSection === 'pomodoro' ? 'block' : 'hidden md:block'}>
-        {/* ── POMODORO TIMER CARD (CYBER FOCUS COCKPIT / TIMER PANEL) ── */}
-        <TimerPanel
-          mode={mode}
-          isRunning={isRunning}
-          sessionCount={sessionCount}
-          isPipActive={isPipActive}
-          currentMinutesSetting={currentMinutesSetting}
-          currentPresets={currentPresets}
-          activeGoalTitle={activeGoal?.title}
-          isSavingEarly={isSavingEarly}
-          focusMinutesSetting={settings.focusMinutes}
-          defaultMinutesForMode={
-            mode === 'pomodoro'
-              ? settings.focusMinutes
-              : mode === 'shortBreak'
-              ? settings.shortBreakMinutes
-              : settings.longBreakMinutes
-          }
-          ambientSound={ambientSound}
-          ambientVolume={settings.ambientVolume ?? 0.6}
-          onTogglePip={handleTogglePip}
-          onOpenZenClock={handleOpenZenClock}
-          onSwitchMode={switchMode}
-          onSetStudyTime={handleSetStudyTime}
-          onStartPause={handleStartPause}
-          onSkip={handleSkip}
-          onReset={handleReset}
-          onFinishEarly={handleFinishEarly}
-          onToggleAmbientSound={toggleAmbientSound}
-          onAmbientVolumeChange={handleAmbientVolumeChange}
-          onStopAmbient={handleStopAmbient}
-        />
-
-        {/* ── DAILY MOTIVATIONAL QUOTE CARD ("BUFF ĐỘNG LỰC") ── */}
-        <div className="mt-5">
-          <DailyQuoteCard />
-        </div>
-
-        {deadlineSummary && (deadlineSummary.overdue > 0 || deadlineSummary.today > 0) && (
-            <DeadlineAlertBanner count={(deadlineSummary.overdue || 0) + (deadlineSummary.today || 0)} onOpen={handleOpenDeadlineModal} />
-        )}
-
-        {/* ── UNIFIED FINANCE & SCHEDULE HUB CARD (COMPACT WIDGET + 4 NÚT MỞ THẲNG 1 CHẠM) ── */}
-        <FinanceScheduleHubCard
-          isAuthenticated={!!currentUser}
-          deadlinesData={deadlinesData}
-          deadlinesLoading={!!currentUser && (goalsQuery.isLoading || matrixQuery.isLoading)}
-          onRefreshDeadlines={loadData}
-          onStartPomodoro={handleStartPomodoroFromDeadline}
-          onOpenHubModal={handleOpenHubModal}
-          onSelectDirectSection={handleSelectDirectSection}
-          onOpenNotificationSettings={handleOpenNotificationModal}
-          onOpenAuthModal={handleOpenAuthModal}
-        />
-
-        {/* ── UNIFIED EPIC QUEST & CRYSTAL DOPAMINE CARD (REACT.MEMO EXTRACTED) ── */}
-        <PomodoroQuestCard
-          goals={goals}
-          selectedGoalId={selectedGoalId}
-          activeGoal={activeGoal}
-          currentUser={currentUser}
-          sessionNote={sessionNote}
-          availablePearls={availablePearls}
-          onSelectGoal={handleSelectGoal}
-          onOpenManualModal={handleOpenManualModal}
-          onOpenGoalModal={handleOpenGoalModal}
-          onOpenAuthModal={handleOpenAuthModal}
-          onOpenRewardShop={handleOpenRewardShop}
-          onChangeSessionNote={handleChangeSessionNote}
-        />
-        </div>
-
-        {/* ── TOP-LEVEL FLAT TABS (CLICK 1 PHÁT RA LUÔN — KHÔNG CẦN VÀO POPUP CON) ── */}
+      <main id="pomodoro-timer-top" className="max-w-6xl mx-auto px-4 pt-4 sm:pt-5 pb-24 md:pb-16 relative z-10">
+        {/* ── THANH CHUYỂN 4 KHÔNG GIAN CHÍNH TRÊN MÁY TÍNH (MẶC ĐỊNH MỞ VÀO POMODORO) ── */}
         <div
-          ref={flatTabsAnchorRef}
-          className={`${mobileSection !== 'pomodoro' ? 'mt-1' : 'mt-8'} max-w-5xl mx-auto p-1.5 rounded-2xl bg-black/75 backdrop-blur-md border border-white/15 flex items-center gap-1.5 overflow-x-auto no-scrollbar justify-start lg:justify-center shadow-xl`}
+          data-testid="desktop-workspace-switcher"
+          className="hidden md:grid grid-cols-4 gap-2 max-w-4xl mx-auto mb-5 p-1.5 rounded-2xl bg-black/75 backdrop-blur-md border border-white/15 shadow-xl"
         >
           <button
-            onClick={() =>
-              startTransition(() => {
-                setActiveTab('cashflow')
-                if (mobileSection !== 'pomodoro') setMobileSection('cashflow')
-              })
-            }
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 cursor-pointer ${
-              activeTab === 'cashflow'
-                ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 shadow-lg shadow-emerald-500/25'
-                : 'text-emerald-300 hover:text-white hover:bg-white/10'
+            type="button"
+            onClick={() => handleMobileNavSelect('pomodoro')}
+            className={`px-3.5 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-2 transition cursor-pointer ${
+              mobileSection === 'pomodoro' || mobileSection === 'goals'
+                ? 'bg-gradient-to-r from-cyan-400 to-sky-500 text-slate-950 shadow-lg shadow-cyan-500/25'
+                : 'text-white/75 hover:text-white hover:bg-white/10'
             }`}
           >
-            <Wallet className="w-4 h-4" />
-            <span>💸 Thu – Chi {!currentUser && '🔒'}</span>
+            <TimerIcon className="w-4 h-4" />
+            <span>⏱️ Tập trung Pomodoro</span>
           </button>
 
           <button
-            onClick={() =>
-              startTransition(() => {
-                setActiveTab('today')
-                if (mobileSection !== 'pomodoro') setMobileSection('today')
-              })
-            }
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 cursor-pointer ${
-              activeTab === 'today'
+            type="button"
+            onClick={() => handleMobileNavSelect('today')}
+            className={`px-3.5 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-2 transition cursor-pointer ${
+              mobileSection === 'today'
                 ? 'bg-gradient-to-r from-sky-500 to-blue-600 text-white shadow-lg shadow-sky-500/25'
                 : 'text-sky-300 hover:text-white hover:bg-white/10'
             }`}
           >
             <Calendar className="w-4 h-4" />
-            <span>📅 Lịch & Việc {!currentUser && '🔒'}</span>
+            <span>📅 Hôm nay & Lịch {!currentUser && '🔒'}</span>
           </button>
 
           <button
-            onClick={() =>
-              startTransition(() => {
-                setJarsInitialTab('goals')
-                setActiveTab('jars')
-                if (mobileSection !== 'pomodoro') setMobileSection('jars')
-              })
-            }
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 cursor-pointer ${
-              activeTab === 'jars'
+            type="button"
+            onClick={() => handleMobileNavSelect('cashflow')}
+            className={`px-3.5 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-2 transition cursor-pointer ${
+              mobileSection === 'cashflow'
+                ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 shadow-lg shadow-emerald-500/25'
+                : 'text-emerald-300 hover:text-white hover:bg-white/10'
+            }`}
+          >
+            <Wallet className="w-4 h-4" />
+            <span>💸 Ví Thu – Chi {!currentUser && '🔒'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleMobileNavSelect('jars')}
+            className={`px-3.5 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-2 transition cursor-pointer ${
+              mobileSection === 'jars'
                 ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 shadow-lg shadow-amber-500/25'
                 : 'text-amber-300 hover:text-white hover:bg-white/10'
             }`}
@@ -2029,201 +2030,332 @@ export default function PomodoroApp() {
             <Coins className="w-4 h-4" />
             <span>🏺 Hũ & Ca Chạy {!currentUser && '🔒'}</span>
           </button>
-
-          <button
-            onClick={() =>
-              startTransition(() => {
-                setActiveTab('goals')
-                if (mobileSection !== 'pomodoro') setMobileSection('goals')
-              })
-            }
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 cursor-pointer ${
-              activeTab === 'goals'
-                ? 'bg-white text-black shadow-lg'
-                : 'text-white/70 hover:text-white hover:bg-white/10'
-            }`}
-          >
-            <Target className="w-4 h-4 text-rose-500" />
-            <span>Mục tiêu lớn {!currentUser ? '🔒' : `(${goals.length})`}</span>
-          </button>
-
-          <button
-            onClick={() => startTransition(() => setActiveTab('matrix'))}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 cursor-pointer ${
-              activeTab === 'matrix'
-                ? 'bg-gradient-to-r from-amber-500 to-rose-500 text-white shadow-lg shadow-amber-500/25'
-                : 'text-white/70 hover:text-white hover:bg-white/10'
-            }`}
-          >
-            <LayoutGrid className="w-4 h-4 text-amber-300" />
-            <span>Ma trận 4 Ô {!currentUser ? '🔒' : '(Việc ngày)'}</span>
-          </button>
-
-          <button
-            onClick={() => startTransition(() => setActiveTab('galaxy'))}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 ${
-              activeTab === 'galaxy'
-                ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-lg shadow-cyan-500/25'
-                : 'text-white/70 hover:text-white hover:bg-white/10'
-            }`}
-          >
-            <Orbit className="w-4 h-4 text-cyan-300" />
-            <span>Thiên hà tri thức {!currentUser && '🔒'}</span>
-          </button>
-
-          <button
-            onClick={() => startTransition(() => setActiveTab('timewarp'))}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 ${
-              activeTab === 'timewarp'
-                ? 'bg-gradient-to-r from-purple-500 to-indigo-600 text-white shadow-lg shadow-purple-500/25'
-                : 'text-white/70 hover:text-white hover:bg-white/10'
-            }`}
-          >
-            <Compass className="w-4 h-4 text-purple-300" />
-            <span>Cỗ máy tương lai {!currentUser && '🔒'}</span>
-          </button>
-
-          <button
-            onClick={() => startTransition(() => setActiveTab('logs'))}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 ${
-              activeTab === 'logs'
-                ? 'bg-white text-black shadow-lg'
-                : 'text-white/70 hover:text-white hover:bg-white/10'
-            }`}
-          >
-            <BookOpen className="w-4 h-4 text-emerald-500" />
-            <span>Nhật ký {!currentUser ? '🔒' : `(${sessions.length})`}</span>
-          </button>
-
-          <button
-            onClick={() => startTransition(() => setActiveTab('stats'))}
-            className={`px-3.5 py-2 text-xs sm:text-sm font-bold rounded-xl flex items-center gap-1.5 transition flex-shrink-0 ${
-              activeTab === 'stats'
-                ? 'bg-white text-black shadow-lg'
-                : 'text-white/70 hover:text-white hover:bg-white/10'
-            }`}
-          >
-            <BarChart3 className="w-4 h-4" />
-            <span>Thống kê {!currentUser && '🔒'}</span>
-          </button>
         </div>
 
-        {/* ── TAB PANELS (GUEST FEATURE GATED) ── */}
-        {!currentUser ? (
-          <GuestFeatureLockCard
-            tab={activeTab}
-            onOpenAuth={() => setIsAuthModalOpen(true)}
+        {/* Thanh Đồng Hồ Mini luôn hiển thị khi chuyển sang Thu-Chi / Lịch & Việc / Hũ / Mục tiêu */}
+        {mobileSection !== 'pomodoro' && (
+          <MiniMobileTimerPill
+            isRunning={isRunning}
+            activeGoalTitle={effectiveTimerGoalTitle}
+            onToggleStartPause={handleStartPause}
+            onBackToPomodoro={() => handleMobileNavSelect('pomodoro')}
           />
-        ) : (
+        )}
+
+        {/* ── KHÔNG GIAN POMODORO MẶC ĐỊNH ── */}
+        {mobileSection === 'pomodoro' && (
+          <div>
+            {/* ── POMODORO TIMER CARD (CYBER FOCUS COCKPIT / TIMER PANEL) ── */}
+            <TimerPanel
+              mode={mode}
+              isRunning={isRunning}
+              sessionCount={sessionCount}
+              isPipActive={isPipActive}
+              currentMinutesSetting={currentMinutesSetting}
+              currentPresets={currentPresets}
+              activeGoalTitle={effectiveTimerGoalTitle}
+              isSavingEarly={isSavingEarly}
+              focusMinutesSetting={settings.focusMinutes}
+              defaultMinutesForMode={
+                mode === 'pomodoro'
+                  ? settings.focusMinutes
+                  : mode === 'shortBreak'
+                  ? settings.shortBreakMinutes
+                  : settings.longBreakMinutes
+              }
+              ambientSound={ambientSound}
+              ambientVolume={settings.ambientVolume ?? 0.6}
+              onTogglePip={handleTogglePip}
+              onOpenZenClock={handleOpenZenClock}
+              onSwitchMode={switchMode}
+              onSetStudyTime={handleSetStudyTime}
+              onStartPause={handleStartPause}
+              onSkip={handleSkip}
+              onReset={handleReset}
+              onFinishEarly={handleFinishEarly}
+              onToggleAmbientSound={toggleAmbientSound}
+              onAmbientVolumeChange={handleAmbientVolumeChange}
+              onStopAmbient={handleStopAmbient}
+            />
+
+            {/* ── DAILY MOTIVATIONAL QUOTE CARD ("BUFF ĐỘNG LỰC") ── */}
+            <div className="mt-5">
+              <DailyQuoteCard />
+            </div>
+
+            {deadlineSummary && (deadlineSummary.overdue > 0 || deadlineSummary.today > 0) && (
+              <DeadlineAlertBanner count={(deadlineSummary.overdue || 0) + (deadlineSummary.today || 0)} onOpen={handleOpenDeadlineModal} />
+            )}
+
+            {/* ── UNIFIED FINANCE & SCHEDULE HUB CARD (COMPACT WIDGET + 4 NÚT MỞ THẲNG 1 CHẠM) ── */}
+            <FinanceScheduleHubCard
+              isAuthenticated={!!currentUser}
+              deadlinesData={deadlinesData}
+              deadlinesLoading={!!currentUser && (goalsQuery.isLoading || matrixQuery.isLoading)}
+              onRefreshDeadlines={loadData}
+              onStartPomodoro={handleStartPomodoroFromDeadline}
+              onOpenHubModal={handleOpenHubModal}
+              onSelectDirectSection={handleSelectDirectSection}
+              onOpenNotificationSettings={handleOpenNotificationModal}
+              onOpenAuthModal={handleOpenAuthModal}
+            />
+
+            {/* ── UNIFIED EPIC QUEST & FREE STUDY CARD ── */}
+            <PomodoroQuestCard
+              goals={goals}
+              selectedGoalId={selectedGoalId}
+              activeGoal={activeGoal}
+              isFreeStudyMode={isFreeStudyMode}
+              schoolSubjects={schoolSubjectSuggestions}
+              currentUser={currentUser}
+              sessionNote={sessionNote}
+              availablePearls={availablePearls}
+              onSelectGoal={handleSelectGoal}
+              onToggleFreeStudyMode={handleToggleFreeStudyMode}
+              onOpenManualModal={handleOpenManualModal}
+              onOpenGoalModal={handleOpenGoalModal}
+              onOpenAuthModal={handleOpenAuthModal}
+              onOpenRewardShop={handleOpenRewardShop}
+              onChangeSessionNote={handleChangeSessionNote}
+            />
+          </div>
+        )}
+
+        {/* ── KHÔNG GIAN RIÊNG CẤP 1: VÍ THU – CHI / LỊCH & VIỆC / HŨ & CA CHẠY ── */}
+        {(mobileSection === 'cashflow' || mobileSection === 'today' || mobileSection === 'jars') && (
+          <div ref={flatTabsAnchorRef}>
+            {!currentUser ? (
+              <GuestFeatureLockCard
+                tab={mobileSection}
+                onOpenAuth={() => setIsAuthModalOpen(true)}
+              />
+            ) : (
+              <>
+                {mobileSection === 'cashflow' && (
+                  <DailyCashflowTab standalone onRefresh={loadData} />
+                )}
+
+                {mobileSection === 'today' && (
+                  <MobileTodayFlatView
+                    onStartPomodoroWithTask={(gid, title) => {
+                      setMobileSection('pomodoro')
+                      handleStartMatrixPomodoro(gid ?? undefined, title)
+                    }}
+                    onOpenFullTimetable={() => handleOpenHubModal('schedule')}
+                    onOpenFullMatrix={() => {
+                      setMobileSection('pomodoro')
+                      setActiveTab('matrix')
+                    }}
+                    onOpenGigPlanner={() => {
+                      setJarsInitialTab('shifts')
+                      setMobileSection('jars')
+                      setActiveTab('jars')
+                    }}
+                    onDataChanged={loadData}
+                  />
+                )}
+
+                {mobileSection === 'jars' && (
+                  <div className="mt-2 animate-in fade-in duration-200">
+                    <FinancialJarsCard initialTab={jarsInitialTab} />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ── THANH TAB GỌN GÀNG DƯỚI MỤC TIÊU LỚN (CHỈ ĐÚNG 3 NÚT TRÊN 1 HÀNG DUY NHẤT) ── */}
+        {(mobileSection === 'pomodoro' || mobileSection === 'goals') && (
           <>
-            {/* ── TAB PHẲNG CẤP 1: SỔ VÍ THU - CHI MINH BẠCH (1 CHẠM RA LUÔN) ── */}
-            {activeTab === 'cashflow' && (
-              <DailyCashflowTab standalone onRefresh={loadData} />
-            )}
-
-            {/* ── TAB PHẲNG CẤP 1: LỊCH HỌC, CA CHẠY & VIỆC CẦN LÀM TRONG NGÀY ── */}
-            {activeTab === 'today' && (
-              <MobileTodayFlatView
-                onStartPomodoroWithTask={(gid, title) => {
-                  setMobileSection('pomodoro')
-                  handleStartMatrixPomodoro(gid ?? undefined, title)
-                }}
-                onOpenFullTimetable={() => handleOpenHubModal('schedule')}
-                onOpenFullMatrix={() => setActiveTab('matrix')}
-                onOpenGigPlanner={() => {
-                  setJarsInitialTab('shifts')
-                  setActiveTab('jars')
-                }}
-                onDataChanged={loadData}
-              />
-            )}
-
-            {/* ── TAB PHẲNG CẤP 1: HŨ TIẾT KIỆM, MỤC TIÊU CON & LỊCH CA CHẠY ── */}
-            {activeTab === 'jars' && (
-              <div className="mt-6 animate-in fade-in duration-200">
-                <FinancialJarsCard initialTab={jarsInitialTab} />
-              </div>
-            )}
-
-            {/* ── TAB: DAILY 4-QUADRANT MATRIX ── */}
-        {activeTab === 'matrix' && (
-          <div className="mt-6 space-y-4 animate-in fade-in duration-200">
-            <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-amber-500/20 border-t-amber-500 rounded-full animate-spin" /></div>}>
-              <EisenhowerMatrixView
-                onStartPomodoroWithGoal={handleStartMatrixPomodoro}
-              />
-            </Suspense>
-          </div>
-        )}
-
-        {/* ── TAB: TOPIC GALAXY ── */}
-        {activeTab === 'galaxy' && (
-          <div className="mt-6 space-y-4 animate-in fade-in duration-200">
-            <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-cyan-500/20 border-t-cyan-500 rounded-full animate-spin" /></div>}>
-              <TopicGalaxyView onBackToGoals={() => setActiveTab('goals')} />
-            </Suspense>
-          </div>
-        )}
-
-        {/* ── TAB: TIME WARP ORACLE & CAPSULES ── */}
-        {activeTab === 'timewarp' && (
-          <div className="mt-6 space-y-5 animate-in fade-in duration-200">
-            <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-rose-500/20 border-t-rose-500 rounded-full animate-spin" /></div>}>
-              <TimeWarpCard />
-            </Suspense>
-
-            <div className="bg-gradient-to-r from-amber-500/15 via-rose-500/15 to-indigo-500/15 border border-amber-500/30 rounded-3xl p-5 backdrop-blur-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-300 flex-shrink-0">
-                  <Mail className="w-5 h-5" />
-                </div>
-                <div>
-                  <h4 className="text-sm font-bold text-amber-200">
-                    Hòm Thư Gửi Tương Lai (Milestone Capsules)
-                  </h4>
-                  <p className="text-xs text-white/70 mt-0.5">
-                    Gửi tâm thư đến chính bạn khi cán mốc 10h, 50h, 100h, 500h, 1000h!
-                  </p>
-                </div>
-              </div>
+            <div
+              ref={flatTabsAnchorRef}
+              data-testid="study-bottom-3tabs"
+              className={`${mobileSection === 'goals' ? 'mt-1' : 'mt-7'} max-w-2xl mx-auto p-1.5 rounded-2xl bg-black/75 backdrop-blur-md border border-white/15 grid grid-cols-3 gap-1.5 shadow-xl`}
+            >
               <button
-                onClick={() => setIsTimeCapsuleOpen(true)}
-                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 hover:opacity-95 text-white text-xs font-bold shadow-lg shadow-amber-500/25 flex items-center justify-center gap-1.5 flex-shrink-0 transition active:scale-95"
+                type="button"
+                onClick={() => startTransition(() => setActiveTab('goals'))}
+                className={`px-3 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  activeTab === 'goals'
+                    ? 'bg-white text-black shadow-lg'
+                    : 'text-white/75 hover:text-white hover:bg-white/10'
+                }`}
               >
-                <Mail className="w-4 h-4" />
-                <span>Mở Hòm Thư</span>
+                <Target className="w-4 h-4 text-rose-500 shrink-0" />
+                <span className="truncate">Mục tiêu {!currentUser ? '🔒' : `(${goals.length})`}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => startTransition(() => setActiveTab('matrix'))}
+                className={`px-3 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  activeTab === 'matrix'
+                    ? 'bg-gradient-to-r from-amber-500 to-rose-500 text-white shadow-lg shadow-amber-500/25'
+                    : 'text-white/75 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <LayoutGrid className="w-4 h-4 text-amber-300 shrink-0" />
+                <span className="truncate">Ma trận 4 Ô {!currentUser && '🔒'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  startTransition(() => {
+                    if (!['logs', 'stats', 'galaxy', 'timewarp'].includes(activeTab)) {
+                      setActiveTab('logs')
+                    }
+                  })
+                }
+                className={`px-3 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  ['logs', 'stats', 'galaxy', 'timewarp'].includes(activeTab)
+                    ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-lg shadow-cyan-500/25'
+                    : 'text-white/75 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <BarChart3 className="w-4 h-4 text-cyan-300 shrink-0" />
+                <span className="truncate">Nhật ký & Khác {!currentUser && '🔒'}</span>
               </button>
             </div>
-          </div>
-        )}
 
-        {/* ── TAB 1: GOALS ── */}
-        {activeTab === 'goals' && (
-          <GoalsPanel
-            goals={goals}
-            filteredGoals={filteredGoals}
-            goalFilter={goalFilter}
-            setGoalFilter={setGoalFilter}
-            onOpenAddGoal={handleOpenGoalModal}
-            onRecordHours={handleRecordHours}
-            onEditGoal={handleEditGoal}
-            onToggleComplete={handleToggleGoalComplete}
-          />
-        )}
+            {/* Bộ chọn phụ gọn nhẹ khi người dùng bấm vào "Nhật ký & Khác" */}
+            {['logs', 'stats', 'galaxy', 'timewarp'].includes(activeTab) && (
+              <div className="mt-3 max-w-xl mx-auto flex flex-wrap items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => setActiveTab('logs'))}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                    activeTab === 'logs'
+                      ? 'bg-emerald-400 text-slate-950 shadow'
+                      : 'bg-white/10 text-white/75 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Nhật ký ({sessions.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => setActiveTab('stats'))}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                    activeTab === 'stats'
+                      ? 'bg-amber-400 text-slate-950 shadow'
+                      : 'bg-white/10 text-white/75 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <BarChart3 className="w-3.5 h-3.5" />
+                  <span>Thống kê</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => setActiveTab('galaxy'))}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                    activeTab === 'galaxy'
+                      ? 'bg-cyan-400 text-slate-950 shadow'
+                      : 'bg-white/10 text-white/75 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <Orbit className="w-3.5 h-3.5" />
+                  <span>Thiên hà</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => setActiveTab('timewarp'))}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                    activeTab === 'timewarp'
+                      ? 'bg-purple-400 text-slate-950 shadow'
+                      : 'bg-white/10 text-white/75 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <Compass className="w-3.5 h-3.5" />
+                  <span>Hòm thư tương lai</span>
+                </button>
+              </div>
+            )}
 
-        {/* ── TAB 2: STUDY SESSIONS LOG ── */}
-        {activeTab === 'logs' && (
-          <LogsPanel
-            sessions={sessions}
-            onOpenManualModal={handleOpenManualModal}
-            onDeleteSession={handleDeleteSession}
-          />
-        )}
+            {/* ── STUDY SUB-PANELS (GUEST FEATURE GATED) ── */}
+            {!currentUser ? (
+              <GuestFeatureLockCard
+                tab={activeTab}
+                onOpenAuth={() => setIsAuthModalOpen(true)}
+              />
+            ) : (
+              <>
+                {activeTab === 'matrix' && (
+                  <div className="mt-6 space-y-4 animate-in fade-in duration-200">
+                    <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-amber-500/20 border-t-amber-500 rounded-full animate-spin" /></div>}>
+                      <EisenhowerMatrixView
+                        onStartPomodoroWithGoal={handleStartMatrixPomodoro}
+                      />
+                    </Suspense>
+                  </div>
+                )}
 
-        {/* ── TAB 3: STATS ── */}
-        {activeTab === 'stats' && (
-          <StatsPanel stats={stats} />
-        )}
+                {activeTab === 'galaxy' && (
+                  <div className="mt-6 space-y-4 animate-in fade-in duration-200">
+                    <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-cyan-500/20 border-t-cyan-500 rounded-full animate-spin" /></div>}>
+                      <TopicGalaxyView onBackToGoals={() => setActiveTab('goals')} />
+                    </Suspense>
+                  </div>
+                )}
+
+                {activeTab === 'timewarp' && (
+                  <div className="mt-6 space-y-5 animate-in fade-in duration-200">
+                    <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-rose-500/20 border-t-rose-500 rounded-full animate-spin" /></div>}>
+                      <TimeWarpCard />
+                    </Suspense>
+
+                    <div className="bg-gradient-to-r from-amber-500/15 via-rose-500/15 to-indigo-500/15 border border-amber-500/30 rounded-3xl p-5 backdrop-blur-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xl">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-300 flex-shrink-0">
+                          <Mail className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h4 className="text-sm font-bold text-amber-200">
+                            Hòm Thư Gửi Tương Lai (Milestone Capsules)
+                          </h4>
+                          <p className="text-xs text-white/70 mt-0.5">
+                            Gửi tâm thư đến chính bạn khi cán mốc 10h, 50h, 100h, 500h, 1000h!
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => setIsTimeCapsuleOpen(true)}
+                        className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 hover:opacity-95 text-white text-xs font-bold shadow-lg shadow-amber-500/25 flex items-center justify-center gap-1.5 flex-shrink-0 transition active:scale-95"
+                      >
+                        <Mail className="w-4 h-4" />
+                        <span>Mở Hòm Thư</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {activeTab === 'goals' && (
+                  <GoalsPanel
+                    goals={goals}
+                    filteredGoals={filteredGoals}
+                    goalFilter={goalFilter}
+                    setGoalFilter={setGoalFilter}
+                    onOpenAddGoal={handleOpenGoalModal}
+                    onRecordHours={handleRecordHours}
+                    onEditGoal={handleEditGoal}
+                    onToggleComplete={handleToggleGoalComplete}
+                  />
+                )}
+
+                {activeTab === 'logs' && (
+                  <LogsPanel
+                    sessions={sessions}
+                    onOpenManualModal={handleOpenManualModal}
+                    onDeleteSession={handleDeleteSession}
+                  />
+                )}
+
+                {activeTab === 'stats' && (
+                  <StatsPanel stats={stats} />
+                )}
+              </>
+            )}
           </>
         )}
       </main>
@@ -2268,6 +2400,7 @@ export default function PomodoroApp() {
             onClose={() => setIsManualModalOpen(false)}
             goals={goals}
             selectedGoalId={selectedGoalId}
+            defaultFreeStudy={isFreeStudyMode}
             onSuccess={async (newHours, isCompleted, goalTitle) => {
               soundManager.playPearlDrop()
               toast.success('💎 Đã ghi nhận giờ học & cộng ngọc pha lê vào lọ!')
@@ -2401,7 +2534,7 @@ export default function PomodoroApp() {
                 : settings.longBreakMinutes) * 60
             }
             topicNote={sessionNote}
-            goalTitle={goals.find((g) => g.id === selectedGoalId)?.title}
+            goalTitle={effectiveTimerGoalTitle}
           />
         )}
 

@@ -123,6 +123,16 @@ async def lifespan(app: FastAPI):
         finally:
             worker_db.close()
 
+    def _run_due_telegram_pomodoros_step():
+        from app.database import SessionLocal
+        from app.services.telegram_ai_service import check_and_complete_due_telegram_pomodoros
+
+        pomo_db = SessionLocal()
+        try:
+            check_and_complete_due_telegram_pomodoros(pomo_db)
+        finally:
+            pomo_db.close()
+
     def _run_local_telegram_poll_step():
         from app.database import SessionLocal
         from app.routers.focus.telegram_chat import poll_telegram_updates_if_no_webhook
@@ -143,6 +153,8 @@ async def lifespan(app: FastAPI):
             try:
                 await asyncio.sleep(5)
                 tick += 5
+                if not os.getenv("TESTING"):
+                    await asyncio.to_thread(_run_due_telegram_pomodoros_step)
                 # Polling nhẹ mỗi 5s khi chạy máy Local (tự tắt hoàn toàn nếu đã có Cloud Webhook)
                 if not os.getenv("RENDER") and not os.getenv("TESTING"):
                     await asyncio.to_thread(_run_local_telegram_poll_step)
@@ -285,6 +297,6 @@ def health():
     """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ & phiên bản AI."""
     return {
         "status": "ok",
-        "version": "3.6.0-full-zero-manual-entry-sync",
+        "version": "3.7.0-multimodal-pomo-free-study",
         "ai_ready": bool((os.getenv("GEMINI_API_KEY") or "").strip()),
     }

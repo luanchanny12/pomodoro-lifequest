@@ -596,7 +596,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 db.rollback()
                 details.append(f"Lỗi gửi sáng (Chat ID {chat_id[:4]}***): {str(e)}")
 
-        # 2. Check Evening
+        # 2. Check Evening (Tích hợp Số Tiền Hiện Có, Thu/Chi hôm nay & Nút 1 chạm Dời việc sang mai / Đánh dấu xong hết)
         evening_due = _is_due(now_vn, evening_time, setting.last_evening_sent_date, today_str)
         if force or evening_due:
             msg = format_telegram_task_message(
@@ -610,8 +610,43 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 deadlines=deadlines,
                 today_vn=today_vn,
             )
+            ev_kb = None
+            if setting.user_id:
+                try:
+                    from app.models import FinancialJar, JarTransaction
+                    living_j = (
+                        db.query(FinancialJar)
+                        .filter(FinancialJar.user_id == setting.user_id, FinancialJar.jar_type == "LIVING")
+                        .first()
+                    )
+                    start_t = datetime.datetime.combine(today_vn, datetime.time.min)
+                    day_txs = (
+                        db.query(JarTransaction)
+                        .filter(JarTransaction.user_id == setting.user_id, JarTransaction.transaction_time >= start_t)
+                        .all()
+                    )
+                    inc_v = int(sum(float(x.amount or 0) for x in day_txs if (x.amount or 0) > 0 and x.transaction_type in ("INCOME", "INCOME_GIG")))
+                    exp_v = int(sum(abs(float(x.amount or 0)) for x in day_txs if (x.amount or 0) < 0 and x.transaction_type == "EXPENSE"))
+                    bal_v = int(round(float(living_j.current_balance or 0), 0)) if living_j else 0
+                    msg += (
+                        f"\n\n💰 <b>Ví hiện có:</b> <code>{bal_v:,}đ</code> "
+                        f"(Thu <code>+{inc_v:,}đ</code> | Chi <code>-{exp_v:,}đ</code>)"
+                    )
+                except Exception:
+                    pass
+                uncompleted_today = [t for t in tasks if not getattr(t, "is_completed", False)]
+                if uncompleted_today:
+                    ev_kb = {
+                        "inline_keyboard": [
+                            [{"text": f"➡️ Dời {len(uncompleted_today)} việc chưa xong sang mai", "callback_data": f"ev_rollover_{today_str}"}],
+                            [{"text": "✅ Đánh dấu đã xong hết hôm nay", "callback_data": f"ev_doneall_{today_str}"}],
+                        ]
+                    }
             try:
-                send_telegram_msg(bot_token, chat_id, msg)
+                if ev_kb:
+                    send_telegram_msg(bot_token, chat_id, msg, reply_markup=ev_kb)
+                else:
+                    send_telegram_msg(bot_token, chat_id, msg)
                 if evening_due:
                     setting.last_evening_sent_date = today_str
                     db.commit()

@@ -5,6 +5,8 @@ import { DailyCashflowTab } from '../components/pomodoro/DailyCashflowTab'
 import { MobileBottomNav } from '../components/pomodoro/MobileBottomNav'
 import { MobileQuickActionSheet } from '../components/pomodoro/MobileQuickActionSheet'
 import { MobileTodayFlatView } from '../components/pomodoro/MobileTodayFlatView'
+import { PomodoroQuestCard } from '../components/pomodoro/PomodoroQuestCard'
+import { ManualLogModal } from '../components/pomodoro/ManualLogModal'
 import { focusService } from '../services/focusService'
 
 vi.mock('../services/focusService', () => ({
@@ -25,6 +27,7 @@ vi.mock('../services/focusService', () => ({
     createMatrixTask: vi.fn(),
     toggleMatrixTask: vi.fn(),
     deleteMatrixTask: vi.fn(),
+    createSession: vi.fn(),
   },
 }))
 
@@ -214,5 +217,111 @@ describe('Bank-Style Wallet Cashflow & Flat 1-Tap Mobile Views', () => {
     })
     expect(screen.getByText('T2')).toBeInTheDocument()
     expect(screen.getByText('CN')).toBeInTheDocument()
+  })
+
+  it('supports Free / Random Subject Study Mode on PomodoroQuestCard and ManualLogModal without polluting big StudyGoals', async () => {
+    const onToggleFreeStudyMode = vi.fn()
+    const onChangeSessionNote = vi.fn()
+
+    const { rerender } = render(
+      <PomodoroQuestCard
+        goals={[
+          {
+            id: 1,
+            title: '700 giờ học tiếng anh',
+            target_hours: 700,
+            current_hours: 42,
+            remaining_hours: 658,
+            progress_percent: 6,
+            is_completed: false,
+          } as any,
+        ]}
+        selectedGoalId={1}
+        activeGoal={{
+          id: 1,
+          title: '700 giờ học tiếng anh',
+          target_hours: 700,
+          current_hours: 42,
+          remaining_hours: 658,
+          progress_percent: 6,
+          is_completed: false,
+        } as any}
+        isFreeStudyMode={false}
+        schoolSubjects={['Thương mại điện tử', 'Quản trị dự án CNTT']}
+        currentUser={{ id: 12, username: 'luanchanny1211' }}
+        sessionNote=""
+        availablePearls={12.5}
+        onSelectGoal={vi.fn()}
+        onToggleFreeStudyMode={onToggleFreeStudyMode}
+        onOpenManualModal={vi.fn()}
+        onOpenGoalModal={vi.fn()}
+        onOpenAuthModal={vi.fn()}
+        onOpenRewardShop={vi.fn()}
+        onChangeSessionNote={onChangeSessionNote}
+      />
+    )
+
+    fireEvent.click(screen.getByText(/Học tự do \/ Môn khác/i))
+    expect(onToggleFreeStudyMode).toHaveBeenCalledWith(true)
+
+    rerender(
+      <PomodoroQuestCard
+        goals={[]}
+        selectedGoalId={null}
+        isFreeStudyMode={true}
+        schoolSubjects={['Thương mại điện tử', 'Quản trị dự án CNTT']}
+        currentUser={{ id: 12, username: 'luanchanny1211' }}
+        sessionNote=""
+        availablePearls={12.5}
+        onSelectGoal={vi.fn()}
+        onToggleFreeStudyMode={onToggleFreeStudyMode}
+        onOpenManualModal={vi.fn()}
+        onOpenGoalModal={vi.fn()}
+        onOpenAuthModal={vi.fn()}
+        onOpenRewardShop={vi.fn()}
+        onChangeSessionNote={onChangeSessionNote}
+      />
+    )
+
+    expect(screen.getByText(/Đang bật Học Tự Do \/ Môn Ngẫu Nhiên/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByText(/Thương mại điện tử/i))
+    expect(onChangeSessionNote).toHaveBeenCalledWith('Thương mại điện tử')
+
+    // ManualLogModal with defaultFreeStudy=true sends goal_id: null
+    vi.mocked(focusService.createSession).mockResolvedValue({
+      id: 501,
+      goal_id: null,
+      duration_minutes: 30,
+      duration_hours: 0.5,
+      session_date: '2026-12-14',
+      topic_note: '⚡ Học tự do: Thương mại điện tử',
+      source: 'manual',
+    } as any)
+
+    const onSuccess = vi.fn()
+    render(
+      <ManualLogModal
+        isOpen={true}
+        onClose={vi.fn()}
+        goals={[
+          {
+            id: 1,
+            title: '700 giờ học tiếng anh',
+            target_hours: 700,
+            current_hours: 42,
+          } as any,
+        ]}
+        selectedGoalId={1}
+        defaultFreeStudy={true}
+        onSuccess={onSuccess}
+      />
+    )
+
+    fireEvent.click(screen.getByText('Lưu giờ học'))
+    await waitFor(() => {
+      expect(focusService.createSession).toHaveBeenCalledWith(
+        expect.objectContaining({ goal_id: null, duration_minutes: 30 })
+      )
+    })
   })
 })

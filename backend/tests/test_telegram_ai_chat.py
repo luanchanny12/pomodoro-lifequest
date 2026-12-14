@@ -1055,5 +1055,274 @@ def test_zero_manual_entry_gig_ship_study_attendance_allocate_and_anti_hallucina
     assert all(t["id"] != del_task_id for t in tasks3)
 
 
+def test_free_study_multimodal_voice_photo_pomodoro_evening_and_nho(tg_ai_user, monkeypatch):
+    """
+    Kiểm thử trọn bộ 5 nâng cấp Telegram AI 3.7.0 + Chế độ Học tự do (không cộng nhầm vào Mục tiêu lớn):
+    1. LOG_STUDY_SESSION môn 'Thương mại điện tử' (2h) khi Mục tiêu lớn là '700 giờ học tiếng anh' ->
+       lưu StudySessionLog(goal_id=None), KHÔNG cộng nhầm vào current_hours của '700 giờ học tiếng anh'!
+    2. Gửi Voice (message.voice) & Ảnh chụp chuyển khoản (message.photo) ->
+       download_telegram_media_as_inline_part nạp base64 inlineData cho Gemini 2.5 Flash & đồng bộ lên Web.
+    3. Bấm giờ Pomodoro trực tiếp trên Telegram (START_POMODORO + pomo_add15 + check_and_complete_due_telegram_pomodoros).
+    4. Quản lý trí nhớ cá nhân (/nho thêm, delmem_0, clearmem).
+    5. Bản tin Chốt ngày (/chotngay + ev_rollover_<YYYY-MM-DD>) & Cảnh báo vượt ngưỡng chi tiêu kèm buổi trống lịch.
+    """
+    from app.models import StudyGoal, StudySessionLog, TelegramPomodoroTimer
+    from app.routers.focus import telegram_chat as tg_router
+    from app.routers.focus.common import vn_now, vn_today
+    from app.services import telegram_ai_service as ai_svc
+
+    headers = tg_ai_user["headers"]
+    chat_id = int(tg_ai_user["chat_id"])
+    uid = tg_ai_user["user_id"]
+    today = vn_today()
+
+    sent_messages = []
+    edited_messages = []
+    captured_media_parts = []
+
+    monkeypatch.setattr(tg_router, "send_telegram_chat_action", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(tg_router, "answer_telegram_callback", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(
+        tg_router,
+        "send_telegram_interactive_msg",
+        lambda tok, cid, txt, reply_markup=None, parse_mode="HTML": (
+            sent_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+    monkeypatch.setattr(
+        tg_router,
+        "edit_telegram_msg",
+        lambda tok, cid, mid, txt, reply_markup=None: (
+            edited_messages.append({"text": txt, "markup": reply_markup}) or {"ok": True}
+        ),
+    )
+
+    # Chuẩn bị Mục tiêu lớn '700 giờ học tiếng anh' với 10.0h ban đầu
+    db = SessionLocal()
+    try:
+        db.query(StudySessionLog).filter(StudySessionLog.user_id == uid).delete()
+        db.query(StudyGoal).filter(StudyGoal.user_id == uid).delete()
+        db.query(TelegramPomodoroTimer).filter(TelegramPomodoroTimer.user_id == uid).delete()
+        eng_goal = StudyGoal(
+            user_id=uid,
+            title="700 giờ học tiếng anh",
+            target_hours=700.0,
+            current_hours=10.0,
+            is_completed=False,
+        )
+        db.add(eng_goal)
+        db.commit()
+        db.refresh(eng_goal)
+        eng_goal_id = eng_goal.id
+    finally:
+        db.close()
+
+    # 1. Học tự do môn 'Thương mại điện tử' 2 tiếng -> KHÔNG được cộng vào '700 giờ học tiếng anh'
+    monkeypatch.setattr(
+        ai_svc,
+        "call_gemini_telegram_agent",
+        lambda *a, **kw: {
+            "reply": "Quá chăm Luân ơi! Tui ghi 2h học tự do Thương mại điện tử lên Web cho Luân rồi nha!",
+            "actions": [
+                {"mode": "EXECUTE", "type": "LOG_STUDY_SESSION", "title": "Thương mại điện tử", "hours": 2.0}
+            ],
+        },
+    )
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970001,
+            "message": {
+                "message_id": 71,
+                "chat": {"id": chat_id},
+                "text": "nay học Thương mại điện tử 2 tiếng ghi giúp tôi",
+            },
+        },
+    )
+    goals_check = client.get("/api/focus/goals", headers=headers).json()
+    eng_after = next(g for g in goals_check if g["id"] == eng_goal_id)
+    assert eng_after["current_hours"] == 10.0  # Giữ nguyên 10.0h, tuyệt đối không bị cộng nhầm!
+    sessions_check = client.get("/api/focus/sessions", headers=headers).json()
+    free_sess = next(s for s in sessions_check if "Thương mại điện tử" in (s.get("topic_note") or ""))
+    assert free_sess["goal_id"] is None
+    assert free_sess["duration_hours"] == 2.0
+
+    # 2. Gửi Voice message & Ảnh chụp bill chuyển khoản
+    monkeypatch.setattr(
+        ai_svc,
+        "download_telegram_media_as_inline_part",
+        lambda token, file_id, default_mime="image/jpeg": {
+            "inlineData": {
+                "mimeType": "audio/ogg" if "voice" in file_id else "image/jpeg",
+                "data": "ZmFrZV9tZWRpYV9ieXRlcw==",
+            }
+        },
+    )
+
+    def _fake_multimodal_gemini(friendly_name, user_message, history, live_context, media_part=None):
+        captured_media_parts.append(media_part)
+        mime = ((media_part or {}).get("inlineData") or {}).get("mimeType")
+        if mime == "audio/ogg":
+            return {
+                "reply": "Tui nghe rõ voice của Luân rồi! Chốt ca ship +280k luôn nha!",
+                "actions": [{"mode": "EXECUTE", "type": "COMPLETE_GIG_SHIFT", "title": "Ca chạy ship voice", "amount": 280000}],
+            }
+        return {
+            "reply": "Tui đọc thấy ảnh bill chuyển khoản 65,000đ mua sách rồi nè, ghi chi luôn nha Luân?",
+            "actions": [{"mode": "SUGGEST", "type": "LOG_EXPENSE", "title": "Chuyển khoản mua sách", "amount": 65000}],
+        }
+
+    monkeypatch.setattr(ai_svc, "call_gemini_telegram_agent", _fake_multimodal_gemini)
+
+    # 2a. Voice message
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970002,
+            "message": {
+                "message_id": 72,
+                "chat": {"id": chat_id},
+                "voice": {"file_id": "voice_file_123", "mime_type": "audio/ogg", "duration": 4},
+            },
+        },
+    )
+    assert captured_media_parts[-1]["inlineData"]["mimeType"] == "audio/ogg"
+
+    # 2b. Photo bill message
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970003,
+            "message": {
+                "message_id": 73,
+                "chat": {"id": chat_id},
+                "photo": [
+                    {"file_id": "photo_small", "width": 90, "height": 90},
+                    {"file_id": "photo_hd_bill", "width": 1080, "height": 1920},
+                ],
+                "caption": "bill vừa chuyển khoản nè",
+            },
+        },
+    )
+    assert captured_media_parts[-1]["inlineData"]["mimeType"] == "image/jpeg"
+    assert "65,000đ" in sent_messages[-1]["text"]
+
+    # 3. Bấm giờ Pomodoro trực tiếp trên Telegram (/pomo 30 Quản trị mạng -> +15p -> tự động hết giờ báo nghỉ)
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970004,
+            "message": {
+                "message_id": 74,
+                "chat": {"id": chat_id},
+                "text": "/pomo 30 Quản trị mạng",
+            },
+        },
+    )
+    pomo_kb = sent_messages[-1]["markup"]["inline_keyboard"]
+    add15_cb = pomo_kb[0][1]["callback_data"]
+    assert add15_cb.startswith("pomo_add15_")
+    timer_id = int(add15_cb.split("_")[-1])
+
+    # Bấm +15p -> tăng lên 45 phút
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970005,
+            "callback_query": {
+                "id": "cq_pomo_add",
+                "data": add15_cb,
+                "message": {"message_id": 75, "chat": {"id": chat_id}},
+            },
+        },
+    )
+    assert "45 phút" in edited_messages[-1]["text"]
+
+    # Tua ends_at về quá khứ và chạy check_and_complete_due_telegram_pomodoros -> tự bắn thông báo hết giờ & cộng giờ học tự do!
+    db = SessionLocal()
+    try:
+        tm = db.query(TelegramPomodoroTimer).filter(TelegramPomodoroTimer.id == timer_id).first()
+        assert tm is not None and tm.goal_id is None  # Học tự do, không dính vào Tiếng Anh!
+        tm.ends_at = vn_now() - datetime.timedelta(seconds=5)
+        db.commit()
+
+        completed_cnt = ai_svc.check_and_complete_due_telegram_pomodoros(db)
+        assert completed_cnt == 1
+    finally:
+        db.close()
+
+    assert "HẾT GIỜ POMODORO RỒI" in sent_messages[-1]["text"]
+    assert "Quản trị mạng" in sent_messages[-1]["text"]
+
+    # 4. Lệnh /nho quản lý trí nhớ cá nhân (thêm + xóa mục #1)
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970006,
+            "message": {
+                "message_id": 76,
+                "chat": {"id": chat_id},
+                "text": "/nho thêm Mình chỉ tập trung tốt nhất khung 21h-23h30",
+            },
+        },
+    )
+    assert "21h-23h30" in sent_messages[-1]["text"]
+    del_cb = sent_messages[-1]["markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert del_cb == "delmem_0"
+
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970007,
+            "callback_query": {
+                "id": "cq_delmem",
+                "data": "delmem_0",
+                "message": {"message_id": 77, "chat": {"id": chat_id}},
+            },
+        },
+    )
+    assert "chưa có ghi nhớ cố định" in edited_messages[-1]["text"]
+
+    # 5. Bản tin Chốt ngày (/chotngay) + bấm 1 chạm Dời việc chưa xong sang mai (ev_rollover_<YYYY-MM-DD>)
+    task_res = client.post(
+        "/api/focus/matrix",
+        headers=headers,
+        json={"title": "Làm slide thuyết trình TMĐT", "quadrant": 1, "date": today.isoformat()},
+    )
+    assert task_res.status_code in (200, 201)
+    rollover_tid = task_res.json()["id"]
+
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970008,
+            "message": {
+                "message_id": 78,
+                "chat": {"id": chat_id},
+                "text": "/chotngay",
+            },
+        },
+    )
+    assert "CHỐT NGÀY CÙNG" in sent_messages[-1]["text"]
+    ev_rollover_cb = sent_messages[-1]["markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert ev_rollover_cb == f"ev_rollover_{today.isoformat()}"
+
+    client.post(
+        "/api/notifications/telegram-webhook",
+        json={
+            "update_id": 970009,
+            "callback_query": {
+                "id": "cq_ev_roll",
+                "data": ev_rollover_cb,
+                "message": {"message_id": 79, "chat": {"id": chat_id}},
+            },
+        },
+    )
+    tomorrow = today + datetime.timedelta(days=1)
+    tomorrow_tasks = client.get(f"/api/focus/matrix?date={tomorrow.isoformat()}", headers=headers).json()
+    assert any(t["id"] == rollover_tid or t["title"] == "Làm slide thuyết trình TMĐT" for t in tomorrow_tasks)
+
+
+
 
 

@@ -1,3 +1,4 @@
+import base64
 import datetime
 import html
 import json
@@ -23,6 +24,7 @@ from app.models import (
     StudyGoal,
     StudySessionLog,
     TelegramChatMessage,
+    TelegramPomodoroTimer,
     TetEarningPlan,
 )
 from app.models_auth import User
@@ -193,6 +195,17 @@ def _get_classes_for_date(
     return lines
 
 
+def list_user_personal_memories(db: Session, user_id: Optional[int]) -> List[str]:
+    """Lấy danh sách các ghi nhớ cá nhân hóa đã lưu của user."""
+    if not user_id:
+        return []
+    setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == user_id).first()
+    if not setting:
+        return []
+    existing_raw = (getattr(setting, "ai_persona_memory", None) or "").strip()
+    return [line.lstrip("-• ").strip() for line in existing_raw.splitlines() if line.strip()]
+
+
 def save_user_personal_memory(db: Session, user_id: Optional[int], new_fact: str) -> Optional[str]:
     """Lưu thêm một ghi nhớ cá nhân hóa (thói quen, giờ rảnh, mục tiêu, hoàn cảnh riêng) cho đúng user_id."""
     if not user_id or not new_fact or not new_fact.strip():
@@ -202,8 +215,7 @@ def save_user_personal_memory(db: Session, user_id: Optional[int], new_fact: str
     if not setting:
         return None
 
-    existing_raw = (getattr(setting, "ai_persona_memory", None) or "").strip()
-    bullets = [line.lstrip("-• ").strip() for line in existing_raw.splitlines() if line.strip()]
+    bullets = list_user_personal_memories(db, user_id)
     lower_set = {b.lower() for b in bullets}
     if clean_fact.lower() not in lower_set:
         bullets.append(clean_fact)
@@ -212,6 +224,145 @@ def save_user_personal_memory(db: Session, user_id: Optional[int], new_fact: str
     setting.ai_persona_memory = "\n".join(f"- {b}" for b in bullets)
     db.commit()
     return clean_fact
+
+
+def delete_user_personal_memory_at(db: Session, user_id: Optional[int], idx: int) -> Optional[str]:
+    """Xóa 1 mục ghi nhớ cá nhân theo chỉ số 0-based."""
+    if not user_id or idx < 0:
+        return None
+    setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == user_id).first()
+    if not setting:
+        return None
+    bullets = list_user_personal_memories(db, user_id)
+    if idx >= len(bullets):
+        return None
+    removed = bullets.pop(idx)
+    setting.ai_persona_memory = "\n".join(f"- {b}" for b in bullets) if bullets else None
+    db.commit()
+    return removed
+
+
+def clear_user_personal_memories(db: Session, user_id: Optional[int]) -> int:
+    """Xóa toàn bộ ghi nhớ cá nhân của user."""
+    if not user_id:
+        return 0
+    setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == user_id).first()
+    if not setting:
+        return 0
+    bullets = list_user_personal_memories(db, user_id)
+    count = len(bullets)
+    setting.ai_persona_memory = None
+    db.commit()
+    return count
+
+
+def download_telegram_media_as_inline_part(
+    token: str,
+    file_id: str,
+    default_mime: str = "image/jpeg",
+) -> Optional[Dict[str, Any]]:
+    """
+    Tải file Voice / Audio / Photo từ Telegram Bot API và mã hóa base64 inlineData cho Gemini 2.5 Flash.
+    Giới hạn an toàn 12MB để tránh quá tải bộ nhớ.
+    """
+    if not token or not file_id:
+        return None
+    clean_tok = token.strip()
+    try:
+        info_resp = requests.get(
+            f"https://api.telegram.org/bot{clean_tok}/getFile",
+            params={"file_id": file_id},
+            timeout=10,
+        )
+        if info_resp.status_code != 200:
+            return None
+        info_json = info_resp.json()
+        if not info_json.get("ok"):
+            return None
+        result = info_json.get("result") or {}
+        file_path = result.get("file_path") or ""
+        file_size = int(result.get("file_size") or 0)
+        if not file_path or file_size > 12 * 1024 * 1024:
+            return None
+
+        dl_resp = requests.get(
+            f"https://api.telegram.org/file/bot{clean_tok}/{file_path}",
+            timeout=20,
+        )
+        if dl_resp.status_code != 200 or not dl_resp.content:
+            return None
+        if len(dl_resp.content) > 12 * 1024 * 1024:
+            return None
+
+        low_path = file_path.lower()
+        mime = default_mime
+        if low_path.endswith((".oga", ".ogg", ".opus")):
+            mime = "audio/ogg"
+        elif low_path.endswith(".mp3"):
+            mime = "audio/mpeg"
+        elif low_path.endswith((".m4a", ".mp4")):
+            mime = "audio/mp4"
+        elif low_path.endswith(".wav"):
+            mime = "audio/wav"
+        elif low_path.endswith(".png"):
+            mime = "image/png"
+        elif low_path.endswith(".webp"):
+            mime = "image/webp"
+        elif low_path.endswith((".jpg", ".jpeg")):
+            mime = "image/jpeg"
+
+        b64_data = base64.b64encode(dl_resp.content).decode("ascii")
+        return {"inlineData": {"mimeType": mime, "data": b64_data}}
+    except Exception as exc:
+        logger.warning(f"Failed downloading Telegram media {file_id}: {exc}")
+        return None
+
+
+def compute_upcoming_empty_school_slots(
+    schedules: List[SchoolClassSchedule],
+    existing_shifts: List[GigShiftPlan],
+    start_date: datetime.date,
+    days_ahead: int = 5,
+) -> List[str]:
+    """
+    Tìm các buổi Sáng (08:00-12:00) hoặc Chiều (13:00-17:30) trống cả Lịch học lẫn Ca chạy
+    trong `days_ahead` ngày tới để AI gợi ý xếp lịch chạy ca bù chi tiêu / ôn tập hợp lý.
+    """
+    semester_start = datetime.date(2026, 11, 30)
+    free_slots: List[str] = []
+    shift_dates_morning = set()
+    shift_dates_afternoon = set()
+    for sp in existing_shifts:
+        if sp.status == "skipped" or not sp.shift_date:
+            continue
+        st = (sp.start_time or "10:00")[:5]
+        if st < "12:30":
+            shift_dates_morning.add(sp.shift_date)
+        else:
+            shift_dates_afternoon.add(sp.shift_date)
+
+    for offset in range(0, days_ahead):
+        d = start_date + datetime.timedelta(days=offset)
+        day_cls = [
+            c
+            for c in schedules
+            if is_class_scheduled_on_date(c, d)
+            and (getattr(c, "start_date", None) is not None or d >= semester_start)
+        ]
+        has_morning_cls = any((c.start_time or "07:00") < "12:00" for c in day_cls)
+        has_afternoon_cls = any((c.end_time or "13:00") > "12:30" and (c.start_time or "13:00") >= "12:00" for c in day_cls)
+        dow = DAY_NAMES_VN.get(d.weekday() + 2, "")
+        day_tag = "Hôm nay" if offset == 0 else ("Ngày mai" if offset == 1 else f"{dow} ({d.strftime('%d/%m')})")
+
+        if not has_morning_cls and d not in shift_dates_morning:
+            if offset > 0 or vn_now().hour < 10:
+                free_slots.append(f"Sáng {day_tag} [{d.isoformat()}] (08:00-12:00 trống lịch)")
+        if not has_afternoon_cls and d not in shift_dates_afternoon:
+            if offset > 0 or vn_now().hour < 15:
+                free_slots.append(f"Chiều {day_tag} [{d.isoformat()}] (13:30-17:30 trống lịch)")
+        if len(free_slots) >= 5:
+            break
+    return free_slots
 
 
 def build_user_live_context(
@@ -356,13 +507,23 @@ def build_user_live_context(
         sections.append("\n[TÀI CHÍNH & CÁC HŨ CỦA TÀI KHOẢN]:\n- Tài khoản chưa khởi tạo hũ tài chính nào.")
 
     start_today_dt = datetime.datetime.combine(today, datetime.time.min)
-    today_txs = (
+    all_today_txs = (
         db.query(JarTransaction)
         .filter(JarTransaction.user_id == uid, JarTransaction.transaction_time >= start_today_dt)
         .order_by(JarTransaction.transaction_time.desc())
-        .limit(8)
         .all()
     )
+    today_exp_sum = sum(
+        abs(float(tx.amount or 0))
+        for tx in all_today_txs
+        if (tx.amount or 0) < 0 and tx.transaction_type == "EXPENSE"
+    )
+    today_inc_sum = sum(
+        float(tx.amount or 0)
+        for tx in all_today_txs
+        if (tx.amount or 0) > 0 and tx.transaction_type in ("INCOME", "INCOME_GIG")
+    )
+    today_txs = all_today_txs[:8]
     if today_txs:
         tx_lines = [
             f"- {'+' if tx.amount >= 0 else ''}{int(tx.amount):,}đ: {tx.description or tx.category}"
@@ -394,10 +555,37 @@ def build_user_live_context(
         )
     else:
         sections.append(
-            "\n[LỊCH CA CHẠY / CA LÀM THÊM]:\n- Hiện KHÔNG có ca chạy/ca làm thêm nào được lên lịch. (Chỉ tư vấn lên ca chạy khi người dùng chủ động nhắc tới kiếm tiền/chạy ca)."
+            "\n[LỊCH CA CHẠY / CA LÀM THÊM]:\n- Hiện KHÔNG có ca chạy/ca làm thêm nào được lên lịch. (Chỉ tư vấn lên ca chạy khi người dùng chủ động nhắc tới kiếm tiền/chạy ca hoặc khi đang vượt ngưỡng chi tiêu cần bù ví)."
         )
 
-    # 5. Nhịp độ tập trung Pomodoro 7 ngày gần nhất & Streak
+    # 4b. Cảnh báo ngưỡng chi tiêu thông minh & Khung buổi trống lịch học thực tế
+    living_bal = float(next((j.current_balance or 0 for j in jars if j.jar_type == "LIVING"), 0.0)) if jars else 0.0
+    free_slots = compute_upcoming_empty_school_slots(schedules, shifts, today, days_ahead=5)
+    SAFE_DAILY_BUDGET = 200_000
+    budget_lines = [
+        f"- Tổng chi hôm nay: -{int(today_exp_sum):,}đ / Ngưỡng an toàn {SAFE_DAILY_BUDGET:,}đ/ngày | Tổng thu hôm nay: +{int(today_inc_sum):,}đ | Ví hiện có: {int(living_bal):,}đ."
+    ]
+    if free_slots:
+        budget_lines.append("- Các buổi TRỐNG LỊCH sắp tới (rảnh để học bù hoặc chạy ca): " + " ; ".join(free_slots))
+    if today_exp_sum >= SAFE_DAILY_BUDGET or (jars and living_bal < 200_000):
+        budget_lines.append(
+            f"- ⚠️ CHÚ Ý TÀI CHÍNH: Hôm nay {friendly_name} đã tiêu vượt ngưỡng {SAFE_DAILY_BUDGET:,}đ (hoặc ví dưới 200,000đ). "
+            f"Nếu {friendly_name} vừa báo tiêu tiền hoặc hỏi về tài chính, hãy nhắc nhẹ nhàng dễ thương và gợi ý xếp 1 ca chạy bù hoặc tiết kiệm vào đúng 1 buổi TRỐNG LỊCH ở trên!"
+        )
+    sections.append("\n[CÂN ĐỐI CHI TIÊU & KHUNG BUỔI TRỐNG SẮP TỚI]:\n" + "\n".join(budget_lines))
+
+    # 5. Nhịp độ tập trung Pomodoro 7 ngày gần nhất, Streak & Phiên Pomodoro đang bấm giờ trên Telegram
+    running_timer = (
+        db.query(TelegramPomodoroTimer)
+        .filter(TelegramPomodoroTimer.user_id == uid, TelegramPomodoroTimer.status == "running")
+        .order_by(TelegramPomodoroTimer.id.desc())
+        .first()
+    )
+    if running_timer:
+        rem_mins = max(0, int(round((running_timer.ends_at - now).total_seconds() / 60)))
+        sections.append(
+            f"\n[PHIÊN POMODORO ĐANG BẤM GIỜ TRÊN TELEGRAM]: Đang chạy '{running_timer.topic}' ({running_timer.duration_minutes} phút, còn khoảng {rem_mins} phút, hết giờ lúc {running_timer.ends_at.strftime('%H:%M')})."
+        )
     week_ago = today - datetime.timedelta(days=6)
     recent_sessions = (
         db.query(StudySessionLog)
@@ -450,12 +638,14 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
                             "COMPLETE_GIG_SHIFT",
                             "ALLOCATE_TO_GOAL",
                             "LOG_STUDY_SESSION",
+                            "START_POMODORO",
                             "MARK_CLASS_ATTENDANCE",
                         ],
                     },
                     "title": {"type": "string"},
                     "amount": {"type": "number"},
                     "hours": {"type": "number"},
+                    "minutes": {"type": "integer"},
                     "target_jar": {"type": "string"},
                     "attendance_status": {"type": "string"},
                     "date": {"type": "string"},
@@ -476,8 +666,9 @@ def call_gemini_telegram_agent(
     user_message: str,
     history: List[Dict[str, str]],
     live_context: str,
+    media_part: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Gọi Gemini 2.5 Flash với khả năng tâm sự tự nhiên, gỡ rối cá nhân hóa và bắt đa hành động."""
+    """Gọi Gemini 2.5 Flash với khả năng tâm sự tự nhiên, hiểu Voice/Ảnh chuyển khoản và bắt đa hành động."""
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     model_name = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
     if not api_key:
@@ -490,28 +681,35 @@ def call_gemini_telegram_agent(
         f"=== 1. PHONG CÁCH TRÒ CHUYỆN TỰ NHIÊN (QUAN TRỌNG NHẤT) ===\n"
         f"- Luôn xưng 'tui' và gọi người dùng là '{friendly_name}'. Nói chuyện mềm mại, tự nhiên, có cảm xúc, đôi khi hóm hỉnh như hai người bạn thân nhắn tin với nhau — TUYỆT ĐỐI KHÔNG trả lời kiểu menu máy móc hay giọng robot khô khan.\n"
         f"- Khi {friendly_name} chào ('hello', 'ê', 'alo') hoặc tám chuyện vu vơ: chào lại thật tự nhiên, hỏi thăm nhẹ nhàng đúng thời điểm trong ngày (VD khuya rồi thì hỏi sao chưa ngủ hay đang cày gì đó), KHÔNG tự dưng xổ ra cả đống số liệu nếu {friendly_name} chưa hỏi.\n"
+        f"- Khi {friendly_name} gửi **TIN NHẮN THOẠI (VOICE / AUDIO)**: hãy lắng nghe trực tiếp giọng nói tiếng Việt của {friendly_name}, đáp lại tự nhiên đúng nội dung họ vừa nói và trích xuất đầy đủ các hành động (thu/chi, chốt ca ship, thêm việc, bấm giờ học...) giống hệt như khi họ gõ chữ!\n"
+        f"- Khi {friendly_name} gửi **HÌNH ẢNH (PHOTO)** (ảnh chụp màn hình chuyển khoản ngân hàng / MoMo / hóa đơn / lịch học / đề cương): đọc kỹ con số & nội dung trên ảnh:\n"
+        f"   • Nếu là ảnh biên lai chuyển tiền ĐI / hóa đơn mua đồ: trích xuất số tiền + nội dung thành `LOG_EXPENSE` (`mode: 'SUGGEST'`, hoặc `'EXECUTE'` nếu caption bảo ghi luôn).\n"
+        f"   • Nếu là ảnh nhận tiền VỀ / tổng kết doanh thu app chạy xe: trích xuất thành `COMPLETE_GIG_SHIFT` hoặc `LOG_INCOME`.\n"
+        f"   • Nếu là ảnh danh sách bài tập / lịch thi: gợi ý tạo `ADD_TASK`.\n"
         f"- Khi {friendly_name} THAN VÃN / TÂM SỰ (mệt mỏi, chán học, áp lực bài vở, kẹt tiền, lười, mất phương hướng):\n"
         f"   1) Đồng cảm và vỗ về cảm xúc thật chân thành trước (liên hệ khéo với dữ liệu thật nếu phù hợp, VD nay vừa học nhiều ca hoặc đang ôm nhiều việc).\n"
         f"   2) Đưa ra CÁCH GIẢI QUYẾT THỰC TẾ, VỪA SỨC dựa đúng trên hồ sơ cá nhân của {friendly_name}: gợi ý nghỉ ngơi hợp lý, chia việc nặng thành bước khởi động siêu nhỏ 15-20 phút, hoặc đề xuất dời bớt việc sang ngày mai/khung giờ trống lịch của {friendly_name}.\n"
         f"   3) Nếu giải pháp có kèm lên lịch mới (`ADD_TASK`), chia nhỏ thành 2-3 việc (`ADD_TASK` nhiều mục) hoặc dời việc đang quá tải sang ngày khác (`RESCHEDULE_TASK`), hãy đặt `mode: 'SUGGEST'` để {friendly_name} chỉ cần bấm 1 nút chốt lịch ngay bên dưới!\n\n"
-        f"=== 2. CÁ NHÂN HÓA 100% & CẤM BỊA DỮ LIỆU ===\n"
+        f"=== 2. CÁ NHÂN HÓA 100%, CẢNH BÁO CHI TIÊU & CẤM BỊA DỮ LIỆU ===\n"
         f"- Mọi lời khuyên về lịch trình, mục tiêu, học tập, tài chính PHẢI bám sát đúng dữ liệu thật của riêng tài khoản {friendly_name} ở phần HỒ SƠ THỰC TẾ bên dưới.\n"
         f"- TUYỆT ĐỐI CẤM TỰ BỊA môn học, tên trường, phòng học, khung giờ, số dư tiền hay công việc không có trong hồ sơ! Nếu tài khoản chưa có lịch trường hoặc không có ca chạy, tuyệt đối không gán ghép chuyện đi học Phenikaa hay đi chạy xe cho họ.\n"
+        f"- Nếu trong hồ sơ có `⚠️ CHÚ Ý TÀI CHÍNH` (hôm nay tiêu vượt 200,000đ hoặc ví dưới 200,000đ) và {friendly_name} vừa ghi chi tiêu mới: hãy khéo léo nhắc nhẹ nhàng và gợi ý đúng 1 buổi **TRỐNG LỊCH** thực tế trong hồ sơ nếu {friendly_name} muốn lên ca chạy bù!\n"
         f"- Nếu {friendly_name} tiết lộ một thông tin/thói quen cá nhân mới đáng nhớ lâu dài (VD: 'tui chỉ học vào được tầm khuya', 'tui đang làm thêm ở quán cafe', 'tui là sinh viên NEU'), hãy ghi tóm tắt 1 câu ngắn vào `personal_memory_to_save`.\n\n"
         f"=== 3. TỰ ĐỘNG CẬP NHẬT TRỌN BỘ TÁC VỤ LÊN WEB KHỎI CẦN NHẬP TAY (`SUGGEST` vs `EXECUTE`) ===\n"
         f"- Mục tiêu cốt lõi: Giúp {friendly_name} chỉ cần nhắn tin trên Telegram là MỌI TÁC VỤ đều được đồng bộ 100% lên Web, không phải mở Web nhập tay:\n"
-        f"  1) Báo chạy ship / làm thêm ĐÃ KIẾM ĐƯỢC tiền hôm nay (VD: 'nay chạy ship kiếm được 320k', 'chốt ca chạy nay được 400k'): dùng `COMPLETE_GIG_SHIFT` (`amount: 320000`, `title: 'Ca chạy ship'`, `date: YYYY-MM-DD`) — hệ thống sẽ vừa chốt Lịch Ca Chạy trên Web, vừa cộng tiền vào **Số Tiền Hiện Có** (hoặc quỹ mục tiêu liên kết) và Sổ Thu Chi hôm nay!\n"
+        f"  1) Báo chạy ship / làm thêm ĐÃ KIẾM ĐƯỢC tiền hôm nay (VD: 'nay chạy ship kiếm được 320k', 'chốt ca chạy nay được 400k'): dùng `COMPLETE_GIG_SHIFT` (`amount: 320000`, `title: 'Ca chạy ship'`, `date: YYYY-MM-DD`).\n"
         f"  2) Lên lịch ca chạy cho ngày tới (VD: 'mai lên ca chạy 10h-14h kiếm 400k đóng quỹ bóng'): dùng `ADD_GIG_SHIFT`.\n"
-        f"  3) Báo **Số tiền hiện có** thực tế đang cầm (tài khoản + tiền mặt, VD: 'hiện có 770k', 'trong tài khoản có 660k tiền mặt 110k'): dùng `SET_JAR_BALANCE` (`amount: 770000`, `target_jar: 'LIVING'`).\n"
+        f"  3) Báo **Số tiền hiện có** thực tế đang cầm (tài khoản + tiền mặt, VD: 'hiện có 770k'): dùng `SET_JAR_BALANCE` (`amount: 770000`, `target_jar: 'LIVING'`).\n"
         f"  4) Báo tiêu tiền (1 hoặc nhiều khoản trong 1 câu, VD: 'tiêu 100k uống nước 50k hộp cóc'): tách đủ từng khoản `LOG_EXPENSE` trừ vào Số Tiền Hiện Có.\n"
         f"  5) Báo thu nhập khác (lương, thưởng, phụ cấp... không phải ca chạy ship): dùng `LOG_INCOME`.\n"
-        f"  6) Trích từ Số Tiền Hiện Có bỏ vào Hũ tiết kiệm hoặc Mục tiêu con (VD: 'trích 200k góp vào quỹ mua giày cho bố'): dùng `ALLOCATE_TO_GOAL` (`amount: 200000`, `title: 'Mua giày cho bố'`, `target_jar: 'TET'`).\n"
+        f"  6) Trích từ Số Tiền Hiện Có bỏ vào Hũ tiết kiệm hoặc Mục tiêu con (VD: 'trích 200k góp vào quỹ mua giày cho bố'): dùng `ALLOCATE_TO_GOAL`.\n"
         f"  7) Thêm việc (`ADD_TASK`), dời việc sang ngày khác (`RESCHEDULE_TASK`), báo xong việc (`COMPLETE_TASK`), xóa việc thừa (`DELETE_TASK`).\n"
-        f"  8) Báo giờ tự học cho mục tiêu lớn (VD: 'nay ngồi học tiếng anh được 2 tiếng rưỡi'): dùng `LOG_STUDY_SESSION` (`title: 'tiếng anh'`, `hours: 2.5`).\n"
-        f"  9) Điểm danh đã đi học hoặc báo nghỉ môn trên trường (VD: 'sáng nay đi học Quản trị dự án rồi', 'chiều nay nghỉ môn Python'): dùng `MARK_CLASS_ATTENDANCE` (`title: 'Quản trị dự án'`, `attendance_status: 'attended'` hoặc `'cancelled'`).\n"
-        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} báo kết quả trực tiếp / ra lệnh cập nhật ('nay chạy ship được 320k cập nhật đi', 'ghi vào đi...', 'cập nhật giúp tui...', 'xong việc B rồi', 'đi học môn X rồi') HOẶC nhắn 'ừ / ok / chốt đi / ghi đi' đồng ý với gợi ý ngay trước.\n"
-        f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện tâm sự tự nhiên ('nay đi uống nước hết 100k với 50k hộp cóc', 'chắc dời bài python sang mai'): hỏi khéo để {friendly_name} bấm 1 nút chốt ngay bên dưới.\n"
-        f"- QUY TẮC SỐNG CÒN: TUYỆT ĐỐI CẤM nói trong `reply` rằng 'Tui đã ghi / đã cập nhật vào hệ thống rồi' mà lại để `actions: []`! Đã nói là ghi/cập nhật thì BẮT BUỘC phải sinh `actions` tương ứng!\n"
+        f"  8) Báo giờ ĐÃ học xong (bao gồm cả Mục tiêu lớn LẪN **môn học tự do ngoài mục tiêu lớn**, VD: 'nay học Thương mại điện tử 2 tiếng', 'nay học tiếng anh 1.5h'): dùng `LOG_STUDY_SESSION` (`title: 'Thương mại điện tử'`, `hours: 2.0`). Hệ thống sẽ tự nhận biết nếu môn đó không nằm trong Mục tiêu lớn thì lưu làm **⚡ Học tự do** (vẫn cộng tổng giờ, Streak & Ngọc Pha Lê mà không cộng nhầm vào Mục tiêu lớn!).\n"
+        f"  9) Muốn **BẮT ĐẦU BẤM GIỜ POMODORO NGAY BÂY GIỜ** trên Telegram (VD: 'bắt đầu học Thương mại điện tử 45 phút nhé', 'bấm giờ học tiếng anh 25p', 'set pomo 30 phút ôn bài'): dùng `START_POMODORO` (`mode: 'EXECUTE'`, `title: 'Thương mại điện tử'`, `minutes: 45`). Khi hết giờ hệ thống sẽ tự gửi tin nhắn báo nghỉ giải lao và lưu giờ + Ngọc Pha Lê lên Web!\n"
+        f"  10) Điểm danh đã đi học hoặc báo nghỉ môn trên trường (VD: 'sáng nay đi học Quản trị dự án rồi'): dùng `MARK_CLASS_ATTENDANCE`.\n"
+        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} yêu cầu bấm giờ `START_POMODORO`, báo kết quả trực tiếp / ra lệnh cập nhật ('nay chạy ship được 320k cập nhật đi', 'ghi vào đi...', 'bắt đầu học 45p nhé', 'xong việc B rồi', 'đi học môn X rồi') HOẶC nhắn 'ừ / ok / chốt đi / ghi đi' đồng ý với gợi ý ngay trước.\n"
+        f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện tâm sự tự nhiên ('nay đi uống nước hết 100k với 50k hộp cóc', gửi ảnh bill không kèm lệnh ghi ngay): hỏi khéo để {friendly_name} bấm 1 nút chốt ngay bên dưới.\n"
+        f"- QUY TẮC SỐNG CÒN: TUYỆT ĐỐI CẤM nói trong `reply` rằng 'Tui đã ghi / đã cập nhật / đã bấm giờ rồi' mà lại để `actions: []`! Đã nói là ghi/cập nhật/bấm giờ thì BẮT BUỘC phải sinh `actions` tương ứng!\n"
         f"- Quy đổi tiền chuẩn VNĐ nguyên: 45k -> 45000, 320k -> 320000, 770k -> 770000, 1tr5 -> 1500000. Ngày chuẩn `YYYY-MM-DD`.\n\n"
         f"=== HỒ SƠ THỰC TẾ CỦA RIÊNG TÀI KHOẢN {friendly_name.upper()} ===\n{live_context}"
     )
@@ -520,7 +718,12 @@ def call_gemini_telegram_agent(
     for h in history[-14:]:
         role_gemini = "model" if h.get("role") == "assistant" else "user"
         contents.append({"role": role_gemini, "parts": [{"text": h.get("content", "")}]})
-    contents.append({"role": "user", "parts": [{"text": user_message}]})
+
+    user_parts: List[Dict[str, Any]] = []
+    if media_part:
+        user_parts.append(media_part)
+    user_parts.append({"text": user_message})
+    contents.append({"role": "user", "parts": user_parts})
 
     payload = {
         "contents": contents,
@@ -704,6 +907,71 @@ def build_fallback_agent_response(
             "actions": actions,
         }
 
+    # Nhận diện yêu cầu BẮT ĐẦU BẤM GIỜ POMODORO ngay trên Telegram (VD: "bắt đầu học Thương mại điện tử 45 phút")
+    pomo_trigger = any(
+        kw in low
+        for kw in ("bắt đầu học", "bat dau hoc", "bấm giờ", "bam gio", "set pomo", "bật pomo", "chạy pomo")
+    )
+    if pomo_trigger:
+        min_match = re.search(r"(\d+)\s*(?:phút|phut|p\b|min)", low)
+        hr_match = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:tiếng|tieng|giờ|gio|h\b)", low)
+        mins = 25
+        if min_match:
+            mins = max(1, min(240, int(min_match.group(1))))
+        elif hr_match:
+            mins = max(1, min(240, int(round(float(hr_match.group(1).replace(",", ".")) * 60))))
+        cleaned_topic = re.sub(
+            r"(?:bắt đầu học|bat dau hoc|bấm giờ học|bấm giờ|bam gio|set pomo|bật pomo|chạy pomo|nhé|nha|đi|giúp tui|\d+\s*(?:phút|phut|p\b|min|tiếng|tieng|giờ|gio|h\b))",
+            " ",
+            user_message,
+            flags=re.IGNORECASE,
+        )
+        cleaned_topic = re.sub(r"\s+", " ", cleaned_topic).strip(" ,.;:-") or "Phiên học tập trung"
+        return {
+            "reply": (
+                f"Chốt luôn {friendly_name} ơi! ⏱️ Tui bấm đồng hồ **{mins} phút** tập trung cho **'{cleaned_topic}'** ngay đây! "
+                f"Cất xao nhãng qua một bên nhé, khi nào hết giờ tui nhắn báo {friendly_name} nghỉ giải lao liền 💪"
+            ),
+            "actions": [
+                {
+                    "mode": "EXECUTE",
+                    "type": "START_POMODORO",
+                    "title": cleaned_topic[:140],
+                    "minutes": mins,
+                }
+            ],
+        }
+
+    # Nhận diện báo cáo ĐÃ HỌC XONG (bao gồm cả môn tự do ngoài mục tiêu lớn, VD: "nay học Thương mại điện tử 2 tiếng")
+    study_done_match = re.search(
+        r"(?:nay\s+|vừa\s+|đã\s+)?(?:ngồi\s+)?(?:học|ôn)\s+(.+?)\s+(?:được\s+)?(\d+(?:[.,]\d+)?)\s*(tiếng|tieng|giờ|gio|h\b|phút|phut|p\b)",
+        user_message,
+        flags=re.IGNORECASE,
+    )
+    if study_done_match and not clauses:
+        subj = study_done_match.group(1).strip(" ,.;:-")
+        val = float(study_done_match.group(2).replace(",", "."))
+        unit = study_done_match.group(3).lower()
+        hrs = round(val / 60.0, 2) if unit.startswith("p") else round(val, 2)
+        if 0 < hrs <= 16:
+            direct_cmd = any(w in low for w in ("ghi", "cập nhật", "lưu", "cộng"))
+            mode = "EXECUTE" if direct_cmd else "SUGGEST"
+            return {
+                "reply": (
+                    f"Chăm chỉ quá {friendly_name} ơi! 🔥 Tui đã ghi nhận **+{hrs} giờ** học môn **'{subj}'** lên Web (cộng Streak & Ngọc Pha Lê đầy đủ) cho {friendly_name} rồi nha!"
+                    if mode == "EXECUTE"
+                    else f"Quá đỉnh luôn {friendly_name} ơi! 🔥 Vừa cày **'{subj}'** được **{hrs} giờ** hả, để tui lưu phiên học này lên Web cộng Streak & Ngọc Pha Lê cho {friendly_name} nhé?"
+                ),
+                "actions": [
+                    {
+                        "mode": mode,
+                        "type": "LOG_STUDY_SESSION",
+                        "title": subj[:140],
+                        "hours": hrs,
+                    }
+                ],
+            }
+
     if any(w in low for w in ("mệt", "chán", "oải", "áp lực", "lười", "buồn", "ngợp", "stress")):
         tomorrow_str = (vn_today() + datetime.timedelta(days=1)).isoformat()
         return {
@@ -784,10 +1052,344 @@ def _parse_safe_iso_date(raw_date: Optional[str], default_date: datetime.date) -
         return default_date
 
 
+_STUDY_STOPWORDS = {"hoc", "on", "mon", "bai", "gio", "tieng", "muc", "tieu", "lon", "tap", "luyen", "cay"}
+
+
+def _strip_study_stopwords(norm_str: str) -> str:
+    tokens = [t for t in norm_str.split() if t and not t.isdigit() and t not in _STUDY_STOPWORDS]
+    return " ".join(tokens)
+
+
+def match_study_goal_or_free_study(goals: List[StudyGoal], raw_title: Optional[str]) -> Optional[StudyGoal]:
+    """
+    Khớp tên môn với Mục tiêu lớn (StudyGoal).
+    Nếu người dùng nêu tên môn KHÔNG khớp với bất kỳ Mục tiêu lớn nào (VD: 'Thương mại điện tử' trong khi mục tiêu lớn là '700 giờ học tiếng anh'),
+    trả về None để ghi nhận là ⚡ Học tự do (goal_id=None), TUYỆT ĐỐI KHÔNG cộng nhầm vào goals[0]!
+    """
+    if not goals:
+        return None
+    clean = (raw_title or "").strip()
+    if not clean:
+        return None
+    nt = _normalize_task_title(clean)
+    if nt in ("muc tieu lon", "muc tieu"):
+        return goals[0]
+    if any(k in nt for k in ("hoc tu do", "tu do", "ngau nhien", "mon khac")):
+        return None
+
+    core_nt = _strip_study_stopwords(nt)
+    if not core_nt:
+        return None
+
+    for g in goals:
+        ng = _normalize_task_title(g.title)
+        core_ng = _strip_study_stopwords(ng)
+        if not core_ng:
+            continue
+        if core_nt in core_ng or core_ng in core_nt:
+            return g
+    return None
+
+
+def build_pomodoro_control_keyboard(timer_id: int) -> Dict[str, Any]:
+    """Bàn phím điều khiển trực tiếp phiên Pomodoro đang chạy ngay trong Telegram."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "⏹️ Dừng sớm & Lưu giờ", "callback_data": f"pomo_finish_{timer_id}"},
+                {"text": "➕ Thêm 15p", "callback_data": f"pomo_add15_{timer_id}"},
+            ],
+            [
+                {"text": "❌ Hủy phiên này", "callback_data": f"pomo_cancel_{timer_id}"},
+            ],
+        ]
+    }
+
+
+def start_telegram_pomodoro_timer(
+    db: Session,
+    user: Optional[User],
+    chat_id: str,
+    topic: str,
+    duration_minutes: int = 25,
+    explicit_goal_id: Optional[int] = None,
+) -> Tuple[TelegramPomodoroTimer, Optional[StudyGoal]]:
+    """Khởi tạo phiên bấm giờ Pomodoro trực tiếp trên Telegram (hỗ trợ cả Mục tiêu lớn & ⚡ Học tự do)."""
+    uid = user.id if user else None
+    now = vn_now()
+    mins = max(1, min(240, int(duration_minutes or 25)))
+    clean_topic = (topic or "").strip() or "Phiên học tập trung"
+
+    # Đóng các phiên running cũ bị treo của cùng chat_id (nếu có) để tránh chạy chồng
+    stale_timers = (
+        db.query(TelegramPomodoroTimer)
+        .filter(TelegramPomodoroTimer.chat_id == chat_id, TelegramPomodoroTimer.status == "running")
+        .all()
+    )
+    for st in stale_timers:
+        st.status = "cancelled"
+
+    goals = (
+        db.query(StudyGoal)
+        .filter(StudyGoal.user_id == uid, StudyGoal.is_completed == False)
+        .all()
+        if uid
+        else []
+    )
+    matched_g: Optional[StudyGoal] = None
+    if explicit_goal_id is not None:
+        if explicit_goal_id > 0:
+            matched_g = next((g for g in goals if g.id == explicit_goal_id), None)
+            if matched_g and clean_topic == "Phiên học tập trung":
+                clean_topic = matched_g.title
+    else:
+        matched_g = match_study_goal_or_free_study(goals, clean_topic)
+
+    timer = TelegramPomodoroTimer(
+        user_id=uid,
+        chat_id=str(chat_id),
+        topic=clean_topic[:180],
+        goal_id=matched_g.id if matched_g else None,
+        duration_minutes=mins,
+        started_at=now,
+        ends_at=now + datetime.timedelta(minutes=mins),
+        status="running",
+        created_at=now,
+    )
+    db.add(timer)
+    db.commit()
+    db.refresh(timer)
+    return timer, matched_g
+
+
+def finish_telegram_pomodoro_timer(
+    db: Session,
+    timer: TelegramPomodoroTimer,
+    early: bool = False,
+) -> Dict[str, Any]:
+    """Hoàn tất phiên Pomodoro trên Telegram -> lưu StudySessionLog, cộng Ngọc Pha Lê, Streak & đồng bộ Web."""
+    now = vn_now()
+    today = now.date()
+    if early:
+        elapsed_sec = max(60.0, (now - timer.started_at).total_seconds())
+        mins = max(1, min(timer.duration_minutes, int(round(elapsed_sec / 60.0))))
+    else:
+        mins = max(1, int(timer.duration_minutes or 25))
+
+    hrs = round(mins / 60.0, 2)
+    matched_g = (
+        db.query(StudyGoal).filter(StudyGoal.id == timer.goal_id).first()
+        if timer.goal_id
+        else None
+    )
+    note_text = timer.topic if matched_g else f"⚡ Học tự do: {timer.topic}"
+    sess = StudySessionLog(
+        user_id=timer.user_id,
+        goal_id=matched_g.id if matched_g else None,
+        duration_minutes=mins,
+        duration_hours=hrs,
+        session_date=today,
+        topic_note=note_text[:240],
+        source="pomodoro",
+    )
+    db.add(sess)
+    if matched_g:
+        from app.routers.focus.common import _propagate_goal_hours
+        matched_g.current_hours = round(float(matched_g.current_hours or 0) + hrs, 2)
+        _propagate_goal_hours(db, matched_g.parent_id, hrs, datetime.datetime.utcnow())
+
+    user_obj = db.query(User).filter(User.id == timer.user_id).first() if timer.user_id else None
+    if timer.user_id:
+        from app.services.streak import update_user_streak
+        update_user_streak(db, timer.user_id)
+
+    timer.status = "completed"
+    db.flush()
+    timer.session_log_id = sess.id
+    db.commit()
+    db.refresh(sess)
+    if user_obj:
+        invalidate_user_cache(user_obj)
+
+    pearls = round(mins / 60.0, 1)
+    mode_tag = f"🎯 Mục tiêu: {matched_g.title} ({round(float(matched_g.current_hours or 0), 1)}h/{round(float(matched_g.target_hours or 0), 1)}h)" if matched_g else "⚡ Học tự do / Môn ngoài mục tiêu lớn"
+    return {
+        "session_id": sess.id,
+        "minutes": mins,
+        "hours": hrs,
+        "pearls": pearls,
+        "goal_title": matched_g.title if matched_g else None,
+        "mode_tag": mode_tag,
+    }
+
+
+def extend_telegram_pomodoro_timer(
+    db: Session,
+    timer: TelegramPomodoroTimer,
+    extra_minutes: int = 15,
+) -> TelegramPomodoroTimer:
+    extra = max(5, min(60, int(extra_minutes)))
+    timer.duration_minutes = int(timer.duration_minutes or 25) + extra
+    base_end = max(timer.ends_at, vn_now())
+    timer.ends_at = base_end + datetime.timedelta(minutes=extra)
+    db.commit()
+    db.refresh(timer)
+    return timer
+
+
+def cancel_telegram_pomodoro_timer(db: Session, timer: TelegramPomodoroTimer) -> None:
+    timer.status = "cancelled"
+    db.commit()
+
+
+def check_and_complete_due_telegram_pomodoros(db: Session) -> int:
+    """
+    Quét các phiên Pomodoro trên Telegram đã hết giờ (`ends_at <= vn_now()`),
+    tự động lưu giờ học + Ngọc Pha Lê lên Web và bắn tin nhắn báo nghỉ giải lao về Telegram!
+    """
+    from app.routers.focus.telegram_chat import _resolve_setting_for_chat_id, send_telegram_interactive_msg
+
+    now = vn_now()
+    due_list = (
+        db.query(TelegramPomodoroTimer)
+        .filter(
+            TelegramPomodoroTimer.status == "running",
+            TelegramPomodoroTimer.ends_at <= now,
+        )
+        .all()
+    )
+    if not due_list:
+        return 0
+
+    completed_count = 0
+    for timer in due_list:
+        try:
+            setting = _resolve_setting_for_chat_id(db, timer.chat_id)
+            token = (setting.telegram_bot_token or "").strip() if setting else ""
+            user_obj = db.query(User).filter(User.id == timer.user_id).first() if timer.user_id else None
+            friendly = resolve_friendly_first_name(user_obj)
+            res = finish_telegram_pomodoro_timer(db, timer, early=False)
+            completed_count += 1
+            if token:
+                gid_code = timer.goal_id or 0
+                next_kb = {
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "🔁 Học tiếp 25 phút nữa",
+                                "callback_data": f"pomostart_25_{gid_code}",
+                            },
+                            {
+                                "text": "⚡ Học tiếp 45 phút",
+                                "callback_data": f"pomostart_45_{gid_code}",
+                            },
+                        ]
+                    ]
+                }
+                alert_html = (
+                    f"🔔 <b>HẾT GIỜ POMODORO RỒI {friendly.upper()} ƠI!</b> 🎉\n\n"
+                    f"• 📚 <b>Chủ đề:</b> {html.escape(timer.topic)}\n"
+                    f"• ⏱️ <b>Thời lượng:</b> +{res['minutes']} phút (<code>+{res['hours']}h</code>)\n"
+                    f"• 💎 <b>Phần thưởng:</b> <code>+{res['pearls']} Ngọc Pha Lê</code> & giữ vững 🔥 Streak\n"
+                    f"• 📌 <b>Phân loại:</b> {html.escape(res['mode_tag'])}\n\n"
+                    f"<i>Đứng dậy vươn vai, uống ngụm nước nghỉ giải lao 5–10 phút nha {friendly}! Tui đồng bộ thẳng lên Web cho {friendly} rồi đó!</i>"
+                )
+                send_telegram_interactive_msg(token, timer.chat_id, alert_html, reply_markup=next_kb)
+        except Exception as exc:
+            logger.warning(f"Failed completing due Telegram Pomodoro {timer.id}: {exc}")
+    return completed_count
+
+
+def build_interactive_evening_checkin_payload(
+    db: Session,
+    user: Optional[User],
+) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """
+    Bản tin Chốt Ngày Tương Tác 22:00 (hoặc khi gõ /chotngay):
+    Tổng kết Giờ học hôm nay + Thu/Chi + Số Tiền Hiện Có + Việc chưa xong kèm nút 1 chạm Dời sang mai / Đánh dấu xong hết!
+    """
+    uid = user.id if user else None
+    friendly = resolve_friendly_first_name(user)
+    today = vn_today()
+
+    sessions = (
+        db.query(StudySessionLog)
+        .filter(StudySessionLog.user_id == uid, StudySessionLog.session_date == today)
+        .all()
+        if uid
+        else []
+    )
+    today_hours = round(sum(float(s.duration_hours or 0) for s in sessions), 2)
+
+    living_jar = _ensure_living_jar(db, uid) if uid else None
+    wallet_bal = int(round(float(living_jar.current_balance or 0), 0)) if living_jar else 0
+
+    start_dt = datetime.datetime.combine(today, datetime.time.min)
+    txs = (
+        db.query(JarTransaction)
+        .filter(JarTransaction.user_id == uid, JarTransaction.transaction_time >= start_dt)
+        .all()
+        if uid
+        else []
+    )
+    inc_sum = int(
+        sum(
+            float(tx.amount or 0)
+            for tx in txs
+            if (tx.amount or 0) > 0 and tx.transaction_type in ("INCOME", "INCOME_GIG")
+        )
+    )
+    exp_sum = int(
+        sum(
+            abs(float(tx.amount or 0))
+            for tx in txs
+            if (tx.amount or 0) < 0 and tx.transaction_type == "EXPENSE"
+        )
+    )
+
+    today_tasks = (
+        db.query(DailyMatrixTask)
+        .filter(DailyMatrixTask.user_id == uid, DailyMatrixTask.date == today)
+        .order_by(DailyMatrixTask.quadrant.asc(), DailyMatrixTask.id.asc())
+        .all()
+        if uid
+        else []
+    )
+    done_tasks = [t for t in today_tasks if t.is_completed]
+    pending_tasks = [t for t in today_tasks if not t.is_completed]
+
+    lines = [
+        f"🌙 <b>CHỐT NGÀY CÙNG {friendly.upper()} ({today.strftime('%d/%m/%Y')}):</b>\n",
+        f"• ⏱️ <b>Tập trung hôm nay:</b> <code>{today_hours} giờ</code> ({len(sessions)} phiên)",
+        f"• 💰 <b>Số tiền hiện có:</b> <code>{wallet_bal:,}đ</code> (Thu <code>+{inc_sum:,}đ</code> | Chi <code>-{exp_sum:,}đ</code>)",
+        f"• ✅ <b>Công việc trong ngày:</b> Hoàn thành <b>{len(done_tasks)}/{len(today_tasks)}</b> việc",
+    ]
+
+    kb_rows: List[List[Dict[str, str]]] = []
+    if pending_tasks:
+        lines.append("\n⏳ <b>Việc hôm nay chưa kịp xong:</b>")
+        for pt in pending_tasks[:6]:
+            lines.append(f"  ▫️ [Ô {pt.quadrant}] {html.escape(pt.title)}")
+        lines.append(
+            f"\n💬 <i>{friendly} muốn dời gọn {len(pending_tasks)} việc này sang ngày mai để tối nay nghỉ ngơi nhẹ đầu, hay thực ra đã làm xong hết rồi? Chạm 1 nút bên dưới nhé:</i>"
+        )
+        iso_d = today.isoformat()
+        kb_rows.append([{"text": f"➡️ Dời {len(pending_tasks)} việc chưa xong sang mai", "callback_data": f"ev_rollover_{iso_d}"}])
+        kb_rows.append([{"text": "✅ Đánh dấu đã xong hết hôm nay", "callback_data": f"ev_doneall_{iso_d}"}])
+    else:
+        lines.append(
+            f"\n🎉 <i>Quá trọn vẹn luôn {friendly} ơi! Hôm nay không còn việc nào tồn đọng cả — nghỉ ngơi sớm lấy sức mai chiến tiếp nha!</i>"
+        )
+
+    markup = {"inline_keyboard": kb_rows} if kb_rows else None
+    return "\n".join(lines), markup
+
+
 def execute_single_ai_action(
     db: Session,
     user: Optional[User],
     action: Dict[str, Any],
+    chat_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Thực thi 1 hành động AI vào DB và trả về metadata phục vụ hiển thị tóm tắt & nút Hoàn tác (Undo).
@@ -1326,16 +1928,11 @@ def execute_single_ai_action(
         mins = max(1, int(round(hrs * 60)))
         s_date = _parse_safe_iso_date(action.get("date"), today)
         goals = db.query(StudyGoal).filter(StudyGoal.user_id == uid, StudyGoal.is_completed == False).all()
-        matched_g = None
-        if raw_title and goals:
-            nt = _normalize_task_title(raw_title)
-            for g in goals:
-                ng = _normalize_task_title(g.title)
-                if ng and nt and (nt in ng or ng in nt):
-                    matched_g = g
-                    break
-        if not matched_g and goals:
-            matched_g = goals[0]
+        matched_g = match_study_goal_or_free_study(goals, raw_title)
+
+        is_free = matched_g is None
+        clean_subj = raw_title or "Phiên tự học"
+        note_val = f"⚡ Học tự do: {clean_subj}" if (is_free and raw_title) else (raw_title or "Ghi nhận giờ học qua Telegram AI")
 
         sess = StudySessionLog(
             user_id=uid,
@@ -1343,7 +1940,7 @@ def execute_single_ai_action(
             duration_minutes=mins,
             duration_hours=hrs,
             session_date=s_date,
-            topic_note=raw_title or "Ghi nhận giờ học qua Telegram AI",
+            topic_note=note_val[:240],
             source="manual",
         )
         db.add(sess)
@@ -1357,15 +1954,52 @@ def execute_single_ai_action(
         db.commit()
         db.refresh(sess)
         invalidate_user_cache(user)
-        g_name = matched_g.title if matched_g else "Tự học"
-        g_prog = f" ({round(float(matched_g.current_hours or 0), 1)}h/{round(float(matched_g.target_hours or 0), 1)}h)" if matched_g else ""
+        if matched_g:
+            g_prog = f" ({round(float(matched_g.current_hours or 0), 1)}h/{round(float(matched_g.target_hours or 0), 1)}h)"
+            summary_msg = f"Đã cộng +{hrs} giờ học vào Mục tiêu lớn '{matched_g.title}'{g_prog} trên Web"
+        else:
+            summary_msg = f"Đã ghi +{hrs} giờ ⚡ Học tự do môn '{clean_subj}' (vẫn cộng tổng giờ, Streak & Ngọc Pha Lê, không cộng nhầm vào Mục tiêu lớn)"
         return {
             "status": "EXECUTED",
             "type": "LOG_STUDY_SESSION",
             "record_id": sess.id,
             "goal_id": matched_g.id if matched_g else None,
             "hours": hrs,
-            "summary": f"Đã cộng +{hrs} giờ học vào '{g_name}'{g_prog} trên Web",
+            "summary": summary_msg,
+        }
+
+    if act_type == "START_POMODORO":
+        mins = int(action.get("minutes") or 0)
+        if mins <= 0 and action.get("hours"):
+            mins = int(round(float(action.get("hours")) * 60))
+        if mins <= 0:
+            mins = 25
+        mins = max(1, min(240, mins))
+        eff_chat_id = str(chat_id or "")
+        if not eff_chat_id and uid:
+            st = db.query(NotificationSetting).filter(NotificationSetting.user_id == uid).first()
+            if st and st.telegram_chat_id:
+                eff_chat_id = str(st.telegram_chat_id)
+        if not eff_chat_id:
+            return None
+        topic = raw_title or "Phiên học tập trung"
+        timer, matched_g = start_telegram_pomodoro_timer(
+            db=db,
+            user=user,
+            chat_id=eff_chat_id,
+            topic=topic,
+            duration_minutes=mins,
+        )
+        end_hm = timer.ends_at.strftime("%H:%M")
+        tag = f"Mục tiêu: {matched_g.title}" if matched_g else "⚡ Học tự do / Môn ngoài mục tiêu lớn"
+        return {
+            "status": "EXECUTED",
+            "type": "START_POMODORO",
+            "record_id": timer.id,
+            "timer_id": timer.id,
+            "duration_minutes": mins,
+            "ends_at_hm": end_hm,
+            "summary": f"Đang bấm giờ Pomodoro {mins} phút: '{timer.topic}' ({tag}) — Hết giờ lúc {end_hm}",
         }
 
     if act_type == "MARK_CLASS_ATTENDANCE":
@@ -1558,6 +2192,11 @@ def undo_executed_ai_actions(
                 else:
                     att.status = item["prev_status"]
                 undone_summaries.append("Đã hoàn tác điểm danh buổi học")
+        elif act_type == "START_POMODORO":
+            tm = db.query(TelegramPomodoroTimer).filter(TelegramPomodoroTimer.id == rec_id).first()
+            if tm and tm.status == "running":
+                tm.status = "cancelled"
+                undone_summaries.append(f"Đã hủy phiên bấm giờ '{tm.topic}'")
 
     if undone_summaries:
         db.commit()
@@ -1609,6 +2248,9 @@ def build_suggestion_button_label(actions: List[Dict[str, Any]]) -> str:
     if act_type == "LOG_STUDY_SESSION":
         hrs = action.get("hours") or action.get("amount") or 0
         return f"✅ Ghi +{hrs}h học"
+    if act_type == "START_POMODORO":
+        mins = action.get("minutes") or 25
+        return f"⏱️ Bấm giờ {mins} phút"
     if act_type == "MARK_CLASS_ATTENDANCE":
         return "✅ Điểm danh lên Web"
     return "✅ Thực hiện giúp tui"
@@ -1620,12 +2262,14 @@ def handle_natural_telegram_conversation(
     chat_id: str,
     user_text: str,
     update_id: Optional[int] = None,
+    media_part: Optional[Dict[str, Any]] = None,
+    media_kind: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Xử lý trọn vẹn 1 lượt trò chuyện AI cá nhân hóa trên Telegram:
+    Xử lý trọn vẹn 1 lượt trò chuyện AI cá nhân hóa trên Telegram (hỗ trợ cả Text, Voice & Ảnh chụp bill/lịch):
     - Chống xử lý lặp update_id
     - Nạp lịch sử hội thoại + hồ sơ cá nhân hóa thật 100% của đúng user
-    - Gọi Gemini 2.5 Flash (hoặc fallback tự nhiên)
+    - Gọi Gemini 2.5 Flash đa phương thức (hoặc fallback tự nhiên)
     - Lưu ghi nhớ cá nhân mới (nếu có) & thực thi EXECUTE / đề xuất đa mục SUGGEST
     """
     uid = user.id if user else None
@@ -1650,21 +2294,62 @@ def handle_natural_telegram_conversation(
     recent_rows.reverse()
     history = [{"role": r.role, "content": r.content} for r in recent_rows]
 
+    effective_prompt = (user_text or "").strip()
+    stored_user_content = effective_prompt
+    if media_part and media_kind == "voice":
+        stored_user_content = f"[🎙️ Tin nhắn thoại] {effective_prompt}".strip()
+        if not effective_prompt:
+            effective_prompt = (
+                f"{friendly_name} vừa gửi một tin nhắn thoại tiếng Việt. "
+                f"Hãy nghe nội dung thoại, trả lời thân thiện xưng 'tui - {friendly_name}' và trích xuất đầy đủ các hành động (nếu có)."
+            )
+    elif media_part and media_kind == "photo":
+        stored_user_content = f"[📸 Gửi ảnh] {effective_prompt}".strip()
+        if not effective_prompt:
+            effective_prompt = (
+                f"{friendly_name} vừa gửi một bức ảnh (có thể là biên lai chuyển khoản ngân hàng / MoMo / hóa đơn / lịch học / bài tập). "
+                f"Hãy đọc kỹ thông tin trên ảnh, trả lời tự nhiên xưng 'tui - {friendly_name}' và đề xuất/ghi nhận hành động tương ứng."
+            )
+
     user_msg_row = TelegramChatMessage(
         user_id=uid,
         chat_id=chat_id,
         telegram_update_id=update_id,
         role="user",
-        content=user_text,
+        content=stored_user_content or "[Tin nhắn đa phương thức]",
     )
     db.add(user_msg_row)
     db.commit()
 
     setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == uid).first() if uid else None
     live_context = build_user_live_context(db, user, setting=setting)
-    ai_result = call_gemini_telegram_agent(friendly_name, user_text, history, live_context)
+    if media_part is not None:
+        ai_result = call_gemini_telegram_agent(
+            friendly_name,
+            effective_prompt,
+            history,
+            live_context,
+            media_part=media_part,
+        )
+    else:
+        ai_result = call_gemini_telegram_agent(
+            friendly_name,
+            effective_prompt,
+            history,
+            live_context,
+        )
     if not ai_result:
-        ai_result = build_fallback_agent_response(friendly_name, user_text, live_context)
+        if media_part and not (user_text or "").strip():
+            ai_result = {
+                "reply": (
+                    f"Tui nhận được {'tin nhắn thoại' if media_kind == 'voice' else 'ảnh'} của {friendly_name} rồi nè, "
+                    f"nhưng kết nối Gemini AI đang chập chờn vài giây nên tui chưa nghe/đọc được file. "
+                    f"{friendly_name} nhắn chữ tóm tắt hoặc gửi lại giúp tui nha!"
+                ),
+                "actions": [],
+            }
+        else:
+            ai_result = build_fallback_agent_response(friendly_name, effective_prompt, live_context)
 
     mem_to_save = (ai_result.get("personal_memory_to_save") or "").strip()
     if mem_to_save and uid:
@@ -1690,6 +2375,7 @@ def handle_natural_telegram_conversation(
                 "đã cộng",
                 "đã trừ",
                 "đã đồng bộ",
+                "đã bấm giờ",
                 "vào hệ thống rồi",
             )
         )
@@ -1717,7 +2403,7 @@ def handle_natural_telegram_conversation(
             continue
         act_mode = (act.get("mode") or "SUGGEST").upper()
         if act_mode == "EXECUTE":
-            exec_res = execute_single_ai_action(db, user, act)
+            exec_res = execute_single_ai_action(db, user, act, chat_id=chat_id)
             if exec_res:
                 executed_records.append(exec_res)
         else:
@@ -1746,7 +2432,10 @@ def handle_natural_telegram_conversation(
     db.refresh(assistant_row)
 
     reply_markup: Optional[Dict[str, Any]] = None
-    if executed_records:
+    pomo_exec = next((it for it in executed_records if it.get("type") == "START_POMODORO" and it.get("timer_id")), None)
+    if pomo_exec:
+        reply_markup = build_pomodoro_control_keyboard(int(pomo_exec["timer_id"]))
+    elif executed_records:
         reply_markup = {
             "inline_keyboard": [
                 [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{assistant_row.id}"}]

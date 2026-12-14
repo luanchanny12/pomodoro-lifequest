@@ -703,6 +703,27 @@ class TelegramChatMessage(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class TelegramPomodoroTimer(Base):
+    """Phiên bấm giờ Pomodoro / Học tự do chạy trực tiếp ngay trong khung chat Telegram."""
+    __tablename__ = "telegram_pomodoro_timers"
+    __table_args__ = (
+        Index("idx_tg_pomo_status_ends", "status", "ends_at"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    chat_id = Column(String, nullable=False, index=True)
+    topic = Column(String, nullable=False)
+    goal_id = Column(Integer, ForeignKey("study_goals.id", ondelete="SET NULL"), nullable=True)
+    duration_minutes = Column(Integer, nullable=False, default=25)
+    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    ends_at = Column(DateTime, nullable=False, index=True)
+    status = Column(String, nullable=False, default="running")  # "running" | "completed" | "cancelled"
+    telegram_message_id = Column(Integer, nullable=True)
+    session_log_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+
 
 
 

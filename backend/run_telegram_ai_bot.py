@@ -30,6 +30,8 @@ from app.routers.focus.telegram_chat import (  # noqa: E402
     process_telegram_update_payload,
     register_telegram_bot_commands,
 )
+from app.routers.notifications import check_and_send_scheduled_reminders  # noqa: E402
+from app.services.telegram_ai_service import check_and_complete_due_telegram_pomodoros  # noqa: E402
 
 
 def main() -> None:
@@ -38,12 +40,37 @@ def main() -> None:
 
     offsets = {}
     last_wh_check = 0.0
+    last_pomo_check = 0.0
+    last_sched_check = 0.0
     active_tokens = []
 
-    print("[Telegram AI Companion] Starting real-time Gemini 2.5 Flash polling daemon...", flush=True)
+    print("[Telegram AI Companion 3.7.0] Starting Multimodal Voice/Photo + Pomodoro + Evening Check-in daemon...", flush=True)
 
     while True:
         now_ts = time.time()
+        # Quét phiên Pomodoro hết giờ mỗi 5 giây để báo nghỉ giải lao & cộng Ngọc Pha Lê đúng giờ
+        if now_ts - last_pomo_check >= 5.0:
+            last_pomo_check = now_ts
+            p_db = SessionLocal()
+            try:
+                done_cnt = check_and_complete_due_telegram_pomodoros(p_db)
+                if done_cnt > 0:
+                    print(f"[Telegram AI] Completed {done_cnt} due Telegram Pomodoro timer(s)!", flush=True)
+            except Exception as p_exc:
+                print(f"[Telegram AI] Pomodoro timer check warning: {p_exc}", flush=True)
+            finally:
+                p_db.close()
+
+        # Quét thông báo định kỳ (Chốt ngày 22h, nhắc trước giờ học 1 tiếng...) mỗi 50 giây
+        if now_ts - last_sched_check >= 50.0:
+            last_sched_check = now_ts
+            s_db = SessionLocal()
+            try:
+                check_and_send_scheduled_reminders(s_db, force=False)
+            except Exception:
+                pass
+            finally:
+                s_db.close()
         if now_ts - last_wh_check > 120 or not active_tokens:
             last_wh_check = now_ts
             db = SessionLocal()
@@ -87,12 +114,12 @@ def main() -> None:
         for tok in list(active_tokens):
             offset = offsets.get(tok, 0)
             allowed = urllib.parse.quote(json.dumps(["message", "callback_query"]))
-            qs = f"?timeout=20&allowed_updates={allowed}"
+            qs = f"?timeout=8&allowed_updates={allowed}"
             if offset > 0:
                 qs += f"&offset={offset}"
             try:
                 req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/getUpdates{qs}")
-                with urllib.request.urlopen(req, timeout=28) as resp:
+                with urllib.request.urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 if not data.get("ok"):
                     time.sleep(2)
