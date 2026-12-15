@@ -1,4 +1,5 @@
 import base64
+import contextvars
 import datetime
 import html
 import json
@@ -10,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 from sqlalchemy.orm import Session, joinedload
 
+from app.ai.gemini_pool import collect_gemini_api_keys, generate_content_with_rotation
 from app.cache import invalidate_user_cache
 from app.models import (
     DailyMatrixTask,
@@ -37,6 +39,9 @@ from app.routers.focus.common import (
 from app.services.phenikaa_sync import is_class_scheduled_on_date
 
 logger = logging.getLogger(__name__)
+_current_extra_keys_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "current_extra_gemini_keys", default=None
+)
 
 DAY_NAMES_VN = {
     2: "Thứ Hai",
@@ -668,13 +673,10 @@ def call_gemini_telegram_agent(
     live_context: str,
     media_part: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Gọi Gemini 2.5 Flash với khả năng tâm sự tự nhiên, hiểu Voice/Ảnh chuyển khoản và bắt đa hành động."""
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    model_name = (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
-    if not api_key:
+    """Gọi Gemini xoay vòng 2 chiều (Multi-API-Key × 4 Model độc lập) với khả năng hiểu Voice/Ảnh & bắt đa hành động."""
+    extra_keys = _current_extra_keys_var.get()
+    if not collect_gemini_api_keys(extra_keys):
         return None
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
 
     system_prompt = (
         f"Bạn là người bạn tri kỷ AI thông minh, tinh tế và gần gũi của {friendly_name} trên Telegram (giống như đang chat trực tiếp với Gemini / ChatGPT phiên bản hiểu rõ cuộc sống của {friendly_name}).\n\n"
@@ -736,40 +738,34 @@ def call_gemini_telegram_agent(
         },
     }
 
-    # Tự động xoay vòng sang gemini-2.5-flash-lite (hạn mức 15 RPM độc lập) nếu gemini-2.5-flash (5 RPM) bị 429 khi chat dồn dập
-    candidate_models = [model_name]
-    if "gemini-2.5-flash-lite" not in candidate_models:
-        candidate_models.append("gemini-2.5-flash-lite")
-
-    for cand_model in candidate_models:
-        cand_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent?key={api_key}"
-        try:
-            resp = requests.post(cand_url, json=payload, timeout=35)
-            if resp.status_code != 200:
-                logger.warning(f"Gemini ({cand_model}) non-200 ({resp.status_code}): {resp.text[:250]}")
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    continue
-                return None
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                continue
-            parts = candidates[0].get("content", {}).get("parts") or []
-            if not parts:
-                continue
-            # Bỏ qua phần thought nội bộ của Gemini 2.5 Flash nếu có
-            non_thought_texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
-            raw_json = non_thought_texts[-1] if non_thought_texts else (parts[-1].get("text") or "")
-            if not raw_json:
-                continue
-            parsed = json.loads(raw_json)
-            if isinstance(parsed, dict) and "reply" in parsed:
-                if not isinstance(parsed.get("actions"), list):
-                    parsed["actions"] = []
-                return parsed
-        except Exception as exc:
-            logger.warning(f"Gemini ({cand_model}) agent error: {exc}")
-            continue
+    rot_result = generate_content_with_rotation(
+        payload=payload,
+        extra_keys_raw=extra_keys,
+        timeout=32,
+        post_fn=requests.post,
+    )
+    if not rot_result:
+        return None
+    try:
+        data, used_model, masked_k = rot_result
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = candidates[0].get("content", {}).get("parts") or []
+        if not parts:
+            return None
+        non_thought_texts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+        raw_json = non_thought_texts[-1] if non_thought_texts else (parts[-1].get("text") or "")
+        if not raw_json:
+            return None
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, dict) and "reply" in parsed:
+            if not isinstance(parsed.get("actions"), list):
+                parsed["actions"] = []
+            logger.info(f"[TelegramAI] Replied via {used_model} ({masked_k})")
+            return parsed
+    except Exception as exc:
+        logger.warning(f"Gemini parse error: {exc}")
     return None
 
 
@@ -2363,21 +2359,26 @@ def handle_natural_telegram_conversation(
 
     setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == uid).first() if uid else None
     live_context = build_user_live_context(db, user, setting=setting)
-    if media_part is not None:
-        ai_result = call_gemini_telegram_agent(
-            friendly_name,
-            effective_prompt,
-            history,
-            live_context,
-            media_part=media_part,
-        )
-    else:
-        ai_result = call_gemini_telegram_agent(
-            friendly_name,
-            effective_prompt,
-            history,
-            live_context,
-        )
+    extra_keys_db = (getattr(setting, "extra_gemini_keys", None) or "").strip() if setting else None
+    ctx_tok = _current_extra_keys_var.set(extra_keys_db or None)
+    try:
+        if media_part is not None:
+            ai_result = call_gemini_telegram_agent(
+                friendly_name,
+                effective_prompt,
+                history,
+                live_context,
+                media_part=media_part,
+            )
+        else:
+            ai_result = call_gemini_telegram_agent(
+                friendly_name,
+                effective_prompt,
+                history,
+                live_context,
+            )
+    finally:
+        _current_extra_keys_var.reset(ctx_tok)
     if not ai_result:
         if media_part and not (user_text or "").strip():
             ai_result = {

@@ -482,6 +482,7 @@ class NotificationSetting(Base):
     telegram_pre_class_enabled = Column(Boolean, default=True)
     pre_class_reminder_minutes = Column(Integer, default=60)
     ai_persona_memory = Column(Text, nullable=True)  # Ghi nhớ cá nhân hóa riêng của từng user từ các cuộc tâm sự
+    extra_gemini_keys = Column(Text, nullable=True)  # Các Gemini API Key phụ xoay vòng hạn mức (lưu trên DB Cloud)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

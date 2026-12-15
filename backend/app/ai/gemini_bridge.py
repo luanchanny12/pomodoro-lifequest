@@ -1,6 +1,7 @@
 import json
 import os
 import requests
+from app.ai.gemini_pool import collect_gemini_api_keys, generate_content_with_rotation
 
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -31,7 +32,7 @@ def _convert_schema(simple_schema):
 
 
 def call_gemini(prompt: str, response_schema: dict = None) -> dict:
-    if not GEMINI_API_KEY:
+    if not collect_gemini_api_keys():
         return {"error": "no_key", "message": "Gemini API key not configured"}
     try:
         system_instruction = "Bạn là AI Coach của LIFE QUEST. Luôn trả lời bằng tiếng Việt. "
@@ -53,20 +54,18 @@ def call_gemini(prompt: str, response_schema: dict = None) -> dict:
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "generationConfig": generation_config,
         }
-        resp = requests.post(
-            f"{GEMINI_URL}?key={GEMINI_API_KEY}",
-            json=payload, timeout=60
-        )
-        if resp.status_code != 200:
-            return {"error": "api_error", "message": f"Gemini API error: {resp.status_code} - {resp.text[:200]}"}
-        data = resp.json()
+        rot_res = generate_content_with_rotation(payload, timeout=45)
+        if not rot_res:
+            return {"error": "api_error", "message": "All Gemini rotation slots temporarily busy"}
+        data, _, _ = rot_res
         candidates = data.get("candidates", [])
         if not candidates:
             return {"error": "empty", "message": "Gemini returned no candidates"}
         parts = candidates[0].get("content", {}).get("parts", [])
         if not parts:
             return {"error": "empty", "message": "Gemini returned no content"}
-        text = parts[0].get("text", "")
+        non_thought = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+        text = non_thought[-1] if non_thought else parts[-1].get("text", "")
         if not text:
             return {"error": "empty", "message": "Gemini returned empty text"}
         return json.loads(text) if isinstance(text, str) else text
@@ -138,7 +137,7 @@ def chat_with_gemini_stream(message: str, history: list = None, system_context: 
 
 def chat_with_gemini(message: str, history: list = None, system_context: str = "") -> str:
     """Gửi tin nhắn chat đến Gemini với context database, trả về text reply."""
-    if not GEMINI_API_KEY:
+    if not collect_gemini_api_keys():
         return ""
     try:
         parts = []
@@ -170,14 +169,13 @@ def chat_with_gemini(message: str, history: list = None, system_context: str = "
                 "maxOutputTokens": 8192,
             }
         }
-        resp = requests.post(
-            f"{GEMINI_URL}?key={GEMINI_API_KEY}",
-            json=payload, timeout=120
-        )
-        if resp.status_code != 200:
+        rot_res = generate_content_with_rotation(payload, timeout=60)
+        if not rot_res:
             return ""
-        data = resp.json()
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+        data, _, _ = rot_res
+        c_parts = data["candidates"][0]["content"]["parts"]
+        non_thought = [p.get("text", "") for p in c_parts if not p.get("thought") and p.get("text")]
+        return non_thought[-1] if non_thought else c_parts[-1]["text"]
     except Exception as e:
         import logging
         logging.error(f"Gemini chat error: {e}")

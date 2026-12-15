@@ -295,36 +295,55 @@ def root():
 _ai_key_check_cache = {"key": "", "valid": False, "ts": 0.0}
 
 
-def _check_gemini_key_valid() -> bool:
+def _check_gemini_key_valid() -> tuple:
+    from app.ai.gemini_pool import collect_gemini_api_keys, get_rotation_models, validate_single_gemini_key
+    from app.database import SessionLocal
+    from app.models import NotificationSetting
     import time
-    import urllib.request
 
-    k = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if not k:
-        return False
-    now_t = time.time()
-    if _ai_key_check_cache["key"] == k and (now_t - _ai_key_check_cache["ts"]) < 600:
-        return bool(_ai_key_check_cache["valid"])
+    extra_chunks: list = []
+    db = SessionLocal()
     try:
-        req = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={k}&pageSize=1"
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            ok = resp.status == 200
+        rows = db.query(NotificationSetting.extra_gemini_keys).filter(NotificationSetting.extra_gemini_keys.isnot(None)).all()
+        extra_chunks = [r[0] for r in rows if r and r[0]]
     except Exception:
-        ok = False
-    _ai_key_check_cache.update({"key": k, "valid": ok, "ts": now_t})
-    return ok
+        pass
+    finally:
+        db.close()
+
+    all_keys = collect_gemini_api_keys("\n".join(extra_chunks))
+    if not all_keys:
+        return False, 0
+
+    sig = "|".join(all_keys)
+    now_t = time.time()
+    if _ai_key_check_cache["key"] == sig and (now_t - _ai_key_check_cache["ts"]) < 600:
+        return bool(_ai_key_check_cache["valid"]), int(_ai_key_check_cache.get("slots", 0))
+
+    valid_cnt = sum(1 for k in all_keys if validate_single_gemini_key(k, timeout=5.0))
+    slots = valid_cnt * len(get_rotation_models())
+    ok = valid_cnt > 0
+    _ai_key_check_cache.update({"key": sig, "valid": ok, "slots": slots, "ts": now_t})
+    return ok, slots
 
 
 @app.get("/api/health")
 def health():
-    """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ & tính hợp lệ thật của GEMINI_API_KEY."""
-    has_key = bool((os.getenv("GEMINI_API_KEY") or "").strip())
-    key_valid = _check_gemini_key_valid() if (has_key and not os.getenv("TESTING")) else has_key
+    """Endpoint nhẹ để Render / uptime monitor kiểm tra dịch vụ & bể xoay vòng GEMINI_API_KEY."""
+    from app.ai.gemini_pool import collect_gemini_api_keys, get_rotation_models
+
+    env_keys = collect_gemini_api_keys()
+    if os.getenv("TESTING"):
+        return {
+            "status": "ok",
+            "version": "3.7.2-round-robin-pool",
+            "ai_ready": bool(env_keys),
+            "rotation_slots": len(env_keys) * len(get_rotation_models()),
+        }
+    key_valid, slots = _check_gemini_key_valid()
     return {
         "status": "ok",
-        "version": "3.7.1-multimodal-failover",
+        "version": "3.7.2-round-robin-pool",
         "ai_ready": key_valid,
-        "ai_key_configured": has_key,
+        "rotation_slots": slots,
     }

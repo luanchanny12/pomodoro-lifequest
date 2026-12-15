@@ -1323,6 +1323,61 @@ def test_free_study_multimodal_voice_photo_pomodoro_evening_and_nho(tg_ai_user, 
     assert any(t["id"] == rollover_tid or t["title"] == "Làm slide thuyết trình TMĐT" for t in tomorrow_tasks)
 
 
+def test_2d_round_robin_multi_key_and_4_model_pool_rotation(monkeypatch):
+    """
+    Kiểm thử Bể Xoay Vòng Hạn Mức 2 Chiều (Multi-API-Key × 4 Model Round-Robin):
+    1. Mỗi lượt gọi tự động xoay sang luồng (Key, Model) kế tiếp, không dồn tải vào 1 model 5 RPM.
+    2. Nếu Key 1 bị sai ký tự (400 API key not valid) và Model đầu của Key 2 bị 429 Too Many Requests,
+       bể tự động cách ly Key 1 + tạm nghỉ slot 429 và nhảy sang Model kế tiếp của Key 2 ngay trong cùng 1 lượt gọi!
+    """
+    from app.ai import gemini_pool
+
+    monkeypatch.setenv("GEMINI_API_KEYS", "bad_render_key_FA00_1234567890,good_key_A_FA0O_1234567890,good_key_B_9999_1234567890")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    gemini_pool._slot_cooldown_until.clear()
+    gemini_pool._bad_key_until.clear()
+    gemini_pool._rr_cursor = 0
+
+    called_urls = []
+
+    class FakeResp:
+        def __init__(self, status_code, body_dict=None, text=""):
+            self.status_code = status_code
+            self._body = body_dict or {}
+            self.text = text
+
+        def json(self):
+            return self._body
+
+    def fake_post(url, json=None, timeout=28):
+        called_urls.append(url)
+        if "bad_render_key_FA00" in url:
+            return FakeResp(400, text="API key not valid. Please pass a valid API key.")
+        if "good_key_A" in url and "gemini-2.5-flash:" in url:
+            return FakeResp(429, text="Resource has been exhausted (e.g. check quota).")
+        return FakeResp(
+            200,
+            body_dict={"candidates": [{"content": {"parts": [{"text": '{"reply":"ok","actions":[]}'}]}}]},
+        )
+
+    res1 = gemini_pool.generate_content_with_rotation({"contents": []}, post_fn=fake_post)
+    assert res1 is not None
+    _, model1, _ = res1
+
+    res2 = gemini_pool.generate_content_with_rotation({"contents": []}, post_fn=fake_post)
+    assert res2 is not None
+    _, model2, _ = res2
+
+    res3 = gemini_pool.generate_content_with_rotation({"contents": []}, post_fn=fake_post)
+    assert res3 is not None
+    _, model3, _ = res3
+
+    # Lượt 2 & 3 không bao giờ gọi lại bad_render_key_FA00 (đã bị cách ly tự động!) và xoay vòng qua các model khác nhau
+    assert len({model1, model2, model3}) >= 2
+    assert sum(1 for u in called_urls if "bad_render_key_FA00" in u) == 1
+
+
+
 
 
 

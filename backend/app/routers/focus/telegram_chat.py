@@ -61,6 +61,7 @@ BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
     {"command": "cachay", "description": "🛵 Xem lịch các ca chạy / ca làm mục tiêu"},
     {"command": "chotngay", "description": "🌙 Tổng kết chốt ngày & dời việc chưa xong sang mai"},
     {"command": "nho", "description": "🧠 Xem & quản lý các thói quen AI đang ghi nhớ về bạn"},
+    {"command": "apikey", "description": "🔑 Xem & thêm API Key Gemini xoay vòng không giới hạn"},
     {"command": "clear", "description": "🧹 Xóa lịch sử trò chuyện cũ để đổi chủ đề AI"},
     {"command": "help", "description": "📋 Mở bảng nút bấm & hướng dẫn nhanh"},
 ]
@@ -549,6 +550,24 @@ def process_telegram_update_payload(
                 "🧹 <b>Đã xóa toàn bộ ghi nhớ thói quen cá nhân cũ của AI!</b>\n<i>Từ giờ bạn tâm sự điều gì mới, AI sẽ học lại từ đầu nhé.</i>",
                 reply_markup={"inline_keyboard": []},
             )
+            return {"ok": True}
+
+        # Nút xóa API Key phụ xoay vòng (/apikey): delkey_<idx>
+        delkey_cb = re.match(r"^delkey_(\d+)$", data)
+        if delkey_cb:
+            from app.ai.gemini_pool import mask_api_key, parse_raw_keys_string
+
+            k_idx = int(delkey_cb.group(1))
+            if setting:
+                saved_keys = parse_raw_keys_string(getattr(setting, "extra_gemini_keys", None))
+                if 0 <= k_idx < len(saved_keys):
+                    removed_k = saved_keys.pop(k_idx)
+                    setting.extra_gemini_keys = "\n".join(saved_keys) if saved_keys else None
+                    db.commit()
+                    answer_telegram_callback(token, cq_id, f"Đã gỡ key {mask_api_key(removed_k)}!")
+                else:
+                    answer_telegram_callback(token, cq_id, "Key này đã được gỡ!")
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "apikey", edit_message_id=message_id)
             return {"ok": True}
 
         # Nút tương tác bản tin Chốt Ngày 22:00: ev_rollover_<YYYY-MM-DD> | ev_doneall_<YYYY-MM-DD>
@@ -1113,6 +1132,48 @@ def process_telegram_update_payload(
             _dispatch_quick_view_command(db, token, chat_id, user_id, "nho")
             return {"ok": True}
 
+        if text_lower == "/apikey":
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "apikey")
+            return {"ok": True}
+
+        if text_lower.startswith("/apikey "):
+            from app.ai.gemini_pool import mask_api_key, parse_raw_keys_string, validate_single_gemini_key
+
+            raw_rest = text[8:].strip()
+            raw_rest = re.sub(r"^(?:thêm|them|add)\s+", "", raw_rest, flags=re.IGNORECASE).strip()
+            new_candidates = parse_raw_keys_string(raw_rest)
+            if not new_candidates or not setting:
+                send_telegram_interactive_msg(
+                    token,
+                    chat_id,
+                    "⚠️ Hãy gửi đúng cú pháp: <code>/apikey thêm AIzaSy...</code> (có thể dán nhiều key cách nhau dấu phẩy hoặc dấu cách nhé!).",
+                )
+                return {"ok": True}
+
+            existing_db_keys = parse_raw_keys_string(getattr(setting, "extra_gemini_keys", None))
+            added_masked = []
+            invalid_masked = []
+            for cand_k in new_candidates:
+                if validate_single_gemini_key(cand_k):
+                    if cand_k not in existing_db_keys:
+                        existing_db_keys.append(cand_k)
+                    added_masked.append(mask_api_key(cand_k))
+                else:
+                    invalid_masked.append(mask_api_key(cand_k))
+
+            if added_masked:
+                setting.extra_gemini_keys = "\n".join(existing_db_keys)
+                db.commit()
+
+            note_parts = []
+            if added_masked:
+                note_parts.append(f"✅ Đã xác thực & nạp thêm <b>{len(added_masked)} API Key</b> vào bể xoay vòng Cloud: <code>{', '.join(added_masked)}</code>")
+            if invalid_masked:
+                note_parts.append(f"❌ Key không hợp lệ (bị Google từ chối): <code>{', '.join(invalid_masked)}</code>")
+            send_telegram_interactive_msg(token, chat_id, "\n".join(note_parts))
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "apikey")
+            return {"ok": True}
+
         if text_lower in ["/pomo", "pomo", "⏱️ bấm giờ pomo"]:
             _dispatch_quick_view_command(db, token, chat_id, user_id, "pomo")
             return {"ok": True}
@@ -1600,6 +1661,38 @@ def _dispatch_quick_view_command(
         user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
         ev_html, ev_kb = build_interactive_evening_checkin_payload(db, user_obj)
         _deliver(ev_html, inline_kb=ev_kb)
+        return
+
+    if cmd_key == "apikey":
+        from app.ai.gemini_pool import get_pool_status_summary, mask_api_key, parse_raw_keys_string
+
+        setting_row = _resolve_setting_for_chat_id(db, chat_id)
+        extra_raw = getattr(setting_row, "extra_gemini_keys", None) if setting_row else None
+        st = get_pool_status_summary(extra_raw)
+        db_keys = parse_raw_keys_string(extra_raw)
+
+        est_rpm = st["healthy_slots"] * 12
+        lines = [
+            "🔑 <b>BỂ XOAY VÒNG HẠN MỨC GEMINI AI (ROUND-ROBIN 2 CHIỀU):</b>\n",
+            f"• 🔄 <b>Quy mô lưới hiện tại:</b> <code>{st['key_count']} API Key × {st['model_count']} Model = {st['total_slots']} luồng độc lập</code>",
+            f"• 🟢 <b>Luồng đang sẵn sàng:</b> <code>{st['healthy_slots']}/{st['total_slots']}</code> (~<code>{est_rpm}+ tin nhắn/phút</code> liên tục)",
+            f"• 🤖 <b>4 Model xoay vòng tự động:</b> <code>{', '.join(st['models'])}</code>\n",
+            "📋 <b>Danh sách API Key trong bể:</b>",
+        ]
+        for idx, ks in enumerate(st["keys"], 1):
+            badge = "🟢 Hợp lệ" if ks["valid"] else "🔴 Sai key / Tạm khóa"
+            lines.append(f"  {idx}. <code>{ks['masked']}</code> — {badge} ({ks['ready_models']}/{ks['total_models']} model)")
+
+        lines.append(
+            "\n💡 <b>Mẹo mở rộng hạn mức vô hạn 100% miễn phí:</b>\n"
+            "Vào https://aistudio.google.com/apikey bằng 1–2 tài khoản Gmail phụ tạo thêm key miễn phí rồi nhắn ngay tại đây:\n"
+            "<code>/apikey thêm AIzaSy...</code>\n"
+            "<i>(Key lưu thẳng lên Database Cloud nên cả Web lẫn Bot 24/24 đều tự xoay vòng vĩnh viễn!)</i>"
+        )
+        kb_rows = []
+        for idx, dk in enumerate(db_keys):
+            kb_rows.append([{"text": f"🗑️ Gỡ key phụ {mask_api_key(dk)}", "callback_data": f"delkey_{idx}"}])
+        _deliver("\n".join(lines), inline_kb={"inline_keyboard": kb_rows} if kb_rows else None)
         return
 
 
