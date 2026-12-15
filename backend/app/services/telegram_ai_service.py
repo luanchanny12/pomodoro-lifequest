@@ -701,8 +701,9 @@ def call_gemini_telegram_agent(
         f"- Mục tiêu cốt lõi: Giúp {friendly_name} chỉ cần nhắn tin trên Telegram là MỌI TÁC VỤ đều được đồng bộ 100% lên Web, không phải mở Web nhập tay:\n"
         f"  1) Báo chạy ship / làm thêm ĐÃ KIẾM ĐƯỢC tiền hôm nay (VD: 'nay chạy ship kiếm được 320k', 'chốt ca chạy nay được 400k'): dùng `COMPLETE_GIG_SHIFT` (`amount: 320000`, `title: 'Ca chạy ship'`, `date: YYYY-MM-DD`).\n"
         f"  2) Lên lịch ca chạy cho ngày tới (VD: 'mai lên ca chạy 10h-14h kiếm 400k đóng quỹ bóng'): dùng `ADD_GIG_SHIFT`.\n"
-        f"  3) Báo **Số tiền hiện có** thực tế đang cầm (tài khoản + tiền mặt, VD: 'hiện có 770k'): dùng `SET_JAR_BALANCE` (`amount: 770000`, `target_jar: 'LIVING'`).\n"
-        f"  4) Báo tiêu tiền (1 hoặc nhiều khoản trong 1 câu, VD: 'tiêu 100k uống nước 50k hộp cóc'): tách đủ từng khoản `LOG_EXPENSE` trừ vào Số Tiền Hiện Có.\n"
+        f"  3) Báo **Số tiền hiện có** thực tế đang cầm (VD: 'hiện có 770k', 'trong tài khoản còn 100k tiền mặt còn 18k', hoặc 'giờ không còn nghìn nào / hết sạch tiền rồi'): dùng `SET_JAR_BALANCE` (`amount: 770000` hoặc `118000` hoặc `0`, `target_jar: 'LIVING'`).\n"
+        f"  4) Báo tiêu tiền MỚI (1 hoặc nhiều khoản MỚI trong tin nhắn hiện tại, VD: 'tiêu 100k uống nước 50k hộp cóc'): tách đủ từng khoản `LOG_EXPENSE`.\n"
+        f"- CẤM GHI TRÙNG LỊCH SỬ CŨ: CHỈ sinh `actions` cho khoản tiền / công việc MỚI người dùng vừa báo ở tin nhắn cuối cùng (hoặc khi họ xác nhận gợi ý chưa ghi ngay trước đó). TUYỆT ĐỐI CẤM tạo lại `LOG_EXPENSE` / `LOG_INCOME` cho các khoản cũ ở những tin nhắn trước đã có nhãn `[HỆ THỐNG ĐÃ GHI SỔ XONG Ở LƯỢT NÀY]`!\n"
         f"  5) Báo thu nhập khác (lương, thưởng, phụ cấp... không phải ca chạy ship): dùng `LOG_INCOME`.\n"
         f"  6) Trích từ Số Tiền Hiện Có bỏ vào Hũ tiết kiệm hoặc Mục tiêu con (VD: 'trích 200k góp vào quỹ mua giày cho bố'): dùng `ALLOCATE_TO_GOAL`.\n"
         f"  7) Thêm việc (`ADD_TASK`), dời việc sang ngày khác (`RESCHEDULE_TASK`), báo xong việc (`COMPLETE_TASK`), xóa việc thừa (`DELETE_TASK`).\n"
@@ -1595,9 +1596,31 @@ def execute_single_ai_action(
         if amt <= 0 or amt > 500_000_000:
             return None
         target_jar = _resolve_target_jar(db, uid, action.get("target_jar"))
-        target_jar.current_balance = round(float(target_jar.current_balance or 0) - amt, 0)
-        target_jar.updated_at = now
+        prev_bal = round(float(target_jar.current_balance or 0), 0)
+        raw_after = round(prev_bal - amt, 0)
         desc = (raw_title or "Chi tiêu ghi qua Trợ lý AI Telegram")[:250]
+
+        # Tiền thực tế trong túi/tài khoản không bao giờ âm (< 0đ):
+        # Nếu chi vượt số dư ghi trên sổ (do có tiền lẻ ngoài sổ chưa nhập thu), tự bù khớp về 0đ thay vì hiện số âm vô lý!
+        sync_tx = None
+        if raw_after < 0:
+            shortfall = abs(raw_after)
+            sync_tx = JarTransaction(
+                jar_id=target_jar.id,
+                user_id=uid,
+                amount=shortfall,
+                transaction_type="BALANCE_SYNC",
+                category="dong_bo_so_du",
+                description=f"Bù khớp tiền thực tế có sẵn ngoài sổ trước khi chi ({desc})"[:250],
+                transaction_time=now,
+            )
+            db.add(sync_tx)
+            db.flush()
+            target_jar.current_balance = 0.0
+        else:
+            target_jar.current_balance = raw_after
+
+        target_jar.updated_at = now
         tx = JarTransaction(
             jar_id=target_jar.id,
             user_id=uid,
@@ -1611,13 +1634,20 @@ def execute_single_ai_action(
         db.commit()
         db.refresh(tx)
         invalidate_user_cache(user)
+        bal_note = (
+            "Ví hiện còn 0đ — đã tiêu hết, không để âm ảo"
+            if raw_after < 0
+            else f"còn {int(target_jar.current_balance):,}đ"
+        )
         return {
             "status": "EXECUTED",
             "type": "LOG_EXPENSE",
             "record_id": tx.id,
+            "sync_tx_id": sync_tx.id if sync_tx else None,
+            "prev_balance": prev_bal,
             "jar_id": target_jar.id,
             "amount": amt,
-            "summary": f"Đã ghi chi -{int(amt):,}đ ({desc}) từ {target_jar.name} (còn {int(target_jar.current_balance):,}đ)",
+            "summary": f"Đã ghi chi -{int(amt):,}đ ({desc}) từ {target_jar.name} ({bal_note})",
         }
 
     if act_type == "LOG_INCOME":
@@ -2131,12 +2161,21 @@ def undo_executed_ai_actions(
                 undone_summaries.append(f"Đã bỏ đánh dấu xong '{t.title}'")
         elif act_type in ("LOG_EXPENSE", "LOG_INCOME"):
             tx = db.query(JarTransaction).filter(JarTransaction.id == rec_id, JarTransaction.user_id == uid).first()
+            sync_id = item.get("sync_tx_id")
+            sync_row = (
+                db.query(JarTransaction).filter(JarTransaction.id == sync_id, JarTransaction.user_id == uid).first()
+                if sync_id
+                else None
+            )
             if tx:
                 jar = db.query(FinancialJar).filter(FinancialJar.id == tx.jar_id).first()
                 if jar:
-                    jar.current_balance = round(float(jar.current_balance or 0) - float(tx.amount or 0), 0)
+                    delta_back = float(tx.amount or 0) + (float(sync_row.amount or 0) if sync_row else 0.0)
+                    jar.current_balance = max(0.0, round(float(jar.current_balance or 0) - delta_back, 0))
                 undone_summaries.append(f"Đã hoàn tác giao dịch {int(tx.amount):,}đ ({tx.description})")
                 db.delete(tx)
+            if sync_row:
+                db.delete(sync_row)
         elif act_type == "SET_JAR_BALANCE":
             jar_id = item.get("jar_id")
             jar = db.query(FinancialJar).filter(FinancialJar.id == jar_id, FinancialJar.user_id == uid).first()
@@ -2328,7 +2367,24 @@ def handle_natural_telegram_conversation(
         .all()
     )
     recent_rows.reverse()
-    history = [{"role": r.role, "content": r.content} for r in recent_rows]
+    history: List[Dict[str, str]] = []
+    for r in recent_rows:
+        hist_content = r.content
+        if r.role == "assistant" and r.action_meta:
+            try:
+                am = json.loads(r.action_meta)
+                if am.get("mode") == "EXECUTED":
+                    done_str = "; ".join(
+                        it.get("summary", "") for it in (am.get("items") or []) if it.get("summary")
+                    )
+                    if done_str:
+                        hist_content = (
+                            f"{hist_content}\n"
+                            f"[HỆ THỐNG ĐÃ GHI SỔ XONG Ở LƯỢT NÀY: {done_str} — CẤM GHI TRÙNG LẠI CÁC KHOẢN NÀY Ở LƯỢT SAU!]"
+                        )
+            except Exception:
+                pass
+        history.append({"role": r.role, "content": hist_content})
 
     effective_prompt = (user_text or "").strip()
     stored_user_content = effective_prompt

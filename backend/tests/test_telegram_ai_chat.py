@@ -839,7 +839,7 @@ def test_set_jar_balance_and_daily_cashflow_web_sync(tg_ai_user, monkeypatch):
 
     cf_after_exp = client.get("/api/finance/daily-cashflow", headers=headers).json()
     assert cf_after_exp["today_expense"] == 150000
-    assert cf_after_exp["living_jar_balance"] == -150000
+    assert cf_after_exp["living_jar_balance"] == 0  # Tiền thực tế trong ví không bao giờ âm (< 0đ)
 
     # 2. Nhắn cập nhật số dư thực tế hiện có là 770k -> Web cập nhật ngay living_jar_balance = 770,000đ
     client.post(
@@ -876,7 +876,7 @@ def test_set_jar_balance_and_daily_cashflow_web_sync(tg_ai_user, monkeypatch):
         },
     )
     cf_after_undo = client.get("/api/finance/daily-cashflow", headers=headers).json()
-    assert cf_after_undo["living_jar_balance"] == -150000
+    assert cf_after_undo["living_jar_balance"] == 0
 
 
 def test_zero_manual_entry_gig_ship_study_attendance_allocate_and_anti_hallucination(tg_ai_user, monkeypatch):

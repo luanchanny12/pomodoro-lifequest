@@ -862,8 +862,20 @@ def process_telegram_update_payload(
                 ).first()
 
             if living_jar:
-                living_jar.current_balance = round(float(living_jar.current_balance or 0) - amt, 0)
-                living_jar.updated_at = vn_now()
+                prev_b = round(float(living_jar.current_balance or 0), 0)
+                after_b = round(prev_b - amt, 0)
+                now_t = vn_now()
+                if after_b < 0:
+                    db.add(JarTransaction(
+                        jar_id=living_jar.id, user_id=user_id, amount=abs(after_b),
+                        transaction_type="BALANCE_SYNC", category="dong_bo_so_du",
+                        description=f"Bù khớp tiền có sẵn ngoài sổ trước khi chi {cat_label}",
+                        transaction_time=now_t,
+                    ))
+                    living_jar.current_balance = 0.0
+                else:
+                    living_jar.current_balance = after_b
+                living_jar.updated_at = now_t
                 tx = JarTransaction(
                     jar_id=living_jar.id,
                     user_id=user_id,
@@ -871,7 +883,7 @@ def process_telegram_update_payload(
                     transaction_type="EXPENSE",
                     category=cat_code,
                     description=f"Chi {cat_label} (Telegram)",
-                    transaction_time=vn_now(),
+                    transaction_time=now_t,
                 )
                 db.add(tx)
                 db.commit()
@@ -1231,12 +1243,24 @@ def process_telegram_update_payload(
             living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
 
             if living_jar:
-                living_jar.current_balance = round(float(living_jar.current_balance or 0) - amt, 0)
-                living_jar.updated_at = vn_now()
+                prev_b = round(float(living_jar.current_balance or 0), 0)
+                after_b = round(prev_b - amt, 0)
+                now_t = vn_now()
+                if after_b < 0:
+                    db.add(JarTransaction(
+                        jar_id=living_jar.id, user_id=user_id, amount=abs(after_b),
+                        transaction_type="BALANCE_SYNC", category="dong_bo_so_du",
+                        description=f"Bù khớp tiền có sẵn ngoài sổ trước khi chi ({desc.capitalize()})",
+                        transaction_time=now_t,
+                    ))
+                    living_jar.current_balance = 0.0
+                else:
+                    living_jar.current_balance = after_b
+                living_jar.updated_at = now_t
                 db.add(JarTransaction(
                     jar_id=living_jar.id, user_id=user_id, amount=-amt,
                     transaction_type="EXPENSE", category="khac",
-                    description=desc.capitalize(), transaction_time=vn_now(),
+                    description=desc.capitalize(), transaction_time=now_t,
                 ))
                 db.commit()
                 send_telegram_interactive_msg(
