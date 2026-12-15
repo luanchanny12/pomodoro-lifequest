@@ -1,3 +1,4 @@
+import calendar
 import logging
 import datetime
 from typing import List, Optional, Dict, Any
@@ -12,6 +13,7 @@ from app.models import (
     FinancialJar,
     FinancialSubGoal,
     JarTransaction,
+    MonthlyFixedBill,
     TetEarningPlan,
     GigShiftPlan,
     SchoolClassSchedule,
@@ -30,6 +32,10 @@ from app.schemas import (
     JarTransactionUpdateRequest,
     WalletBalanceSyncRequest,
     CashflowCategoryStat,
+    MonthlyFixedBillCreate,
+    MonthlyFixedBillUpdate,
+    MonthlyFixedBillReserveRequest,
+    MonthlyFixedBillResponse,
     DailyIncomeRequest,
     JarTransactionResponse,
     DailyCashflowResponse,
@@ -1017,7 +1023,7 @@ def get_daily_cashflow(
             if living_jar
             and t.jar_id == living_jar.id
             and float(t.amount or 0) < 0
-            and t.transaction_type in ("SUBGOAL_ALLOCATE", "TRANSFER")
+            and t.transaction_type in ("SUBGOAL_ALLOCATE", "TRANSFER", "FIXED_BILL_RESERVE")
         ),
         0,
     )
@@ -1056,6 +1062,32 @@ def get_daily_cashflow(
             )
         )
 
+    fixed_bill_rows = (
+        db.query(MonthlyFixedBill)
+        .filter(
+            MonthlyFixedBill.user_id == user_id if user_id else MonthlyFixedBill.user_id.is_(None),
+            MonthlyFixedBill.is_active == True,
+        )
+        .order_by(MonthlyFixedBill.due_day.asc(), MonthlyFixedBill.id.asc())
+        .all()
+    )
+    formatted_fixed_bills = [format_monthly_fixed_bill(b, ref_date=vn_today()) for b in fixed_bill_rows]
+    fixed_reserved_sum = round(sum(fb.reserved_amount for fb in formatted_fixed_bills), 0)
+    fixed_unpaid_this_month_sum = round(
+        sum(fb.remaining_to_reserve for fb in formatted_fixed_bills if not fb.is_paid_this_month),
+        0,
+    )
+    fixed_upcoming_needed_sum = round(
+        sum(
+            fb.remaining_to_reserve
+            for fb in formatted_fixed_bills
+            if (not fb.is_paid_this_month) or (fb.days_until_due <= 20)
+        ),
+        0,
+    )
+    # Tiền rảnh thực sự được phép tiêu = Ví hiện có trừ đi các khoản phí cố định tháng này chưa cất đủ
+    free_spendable = max(0.0, round(living_now - fixed_unpaid_this_month_sum, 0))
+
     return DailyCashflowResponse(
         date=ref_date.isoformat(),
         period=norm_period,
@@ -1071,6 +1103,11 @@ def get_daily_cashflow(
         today_net=today_net,
         living_jar_id=living_jar.id if living_jar else None,
         living_jar_balance=living_now,
+        fixed_bills=formatted_fixed_bills,
+        fixed_bills_reserved_total=fixed_reserved_sum,
+        fixed_bills_unpaid_this_month_total=fixed_unpaid_this_month_sum,
+        fixed_bills_upcoming_needed_total=fixed_upcoming_needed_sum,
+        free_spendable_balance=free_spendable,
         category_breakdown=breakdown,
         transactions=_format_tx_list(db, txs, balance_after_map=balance_after_map),
     )
@@ -1120,6 +1157,353 @@ def sync_wallet_actual_balance(
         "living_jar_balance": new_bal,
         "delta": delta,
         "message": f"Đã cập nhật Số Tiền Hiện Có thành {int(new_bal):,}đ!",
+    }
+
+
+def _next_month_ym(ym: str) -> str:
+    try:
+        y_str, m_str = ym.split("-")[:2]
+        yr, mo = int(y_str), int(m_str)
+    except Exception:
+        td = vn_today()
+        yr, mo = td.year, td.month
+    if mo >= 12:
+        return f"{yr + 1:04d}-01"
+    return f"{yr:04d}-{mo + 1:02d}"
+
+
+def _due_date_for_ym(ym: str, due_day: Optional[int]) -> datetime.date:
+    try:
+        y_str, m_str = ym.split("-")[:2]
+        yr, mo = int(y_str), int(m_str)
+    except Exception:
+        td = vn_today()
+        yr, mo = td.year, td.month
+    d = max(1, min(31, int(due_day or 1)))
+    last_day = calendar.monthrange(yr, mo)[1]
+    return datetime.date(yr, mo, min(d, last_day))
+
+
+def format_monthly_fixed_bill(
+    bill: MonthlyFixedBill,
+    ref_date: Optional[datetime.date] = None,
+) -> MonthlyFixedBillResponse:
+    today = ref_date or vn_today()
+    current_ym = today.strftime("%Y-%m")
+    is_paid_curr = (bill.last_paid_month == current_ym)
+    target_ym = _next_month_ym(current_ym) if is_paid_curr else current_ym
+
+    amt = round(max(0.0, float(bill.monthly_amount or 0)), 0)
+    res_amt = round(max(0.0, float(bill.reserved_amount or 0)), 0)
+    rem_amt = max(0.0, round(amt - res_amt, 0))
+
+    due_d = max(1, min(31, int(bill.due_day or 1)))
+    next_due = _due_date_for_ym(target_ym, due_d)
+    days_left = (next_due - today).days
+
+    return MonthlyFixedBillResponse(
+        id=bill.id,
+        title=bill.title,
+        icon=bill.icon or "📌",
+        monthly_amount=amt,
+        due_day=due_d,
+        is_paid_this_month=is_paid_curr,
+        target_cycle_ym=target_ym,
+        reserved_amount=res_amt,
+        remaining_to_reserve=rem_amt,
+        next_due_date=next_due.isoformat(),
+        days_until_due=days_left,
+        last_paid_month=bill.last_paid_month,
+        auto_remind=bool(True if bill.auto_remind is None else bill.auto_remind),
+        note=bill.note,
+    )
+
+
+@router.get("/fixed-bills", response_model=List[MonthlyFixedBillResponse])
+def list_monthly_fixed_bills(
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Lấy danh sách các khoản phí cố định hằng tháng (VD: 135k AI, 120k 4G...)."""
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+    rows = (
+        db.query(MonthlyFixedBill)
+        .filter(
+            MonthlyFixedBill.user_id == user_id if user_id else MonthlyFixedBill.user_id.is_(None),
+            MonthlyFixedBill.is_active == True,
+        )
+        .order_by(MonthlyFixedBill.due_day.asc(), MonthlyFixedBill.id.asc())
+        .all()
+    )
+    today = vn_today()
+    return [format_monthly_fixed_bill(b, ref_date=today) for b in rows]
+
+
+@router.post("/fixed-bills", response_model=MonthlyFixedBillResponse, status_code=201)
+def create_monthly_fixed_bill(
+    payload: MonthlyFixedBillCreate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Thêm khoản phí cố định hằng tháng mới."""
+    real_user = _get_real_user(user)
+    user_id = real_user.id if real_user else None
+    clean_title = (payload.title or "").strip()
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="Tên khoản phí cố định không được để trống!")
+    if len(clean_title) > 120:
+        raise HTTPException(status_code=400, detail="Tên khoản phí không quá 120 ký tự!")
+
+    amt = _validate_positive_money(payload.monthly_amount, "Số tiền cố định hằng tháng")
+    due_d = max(1, min(31, int(payload.due_day or 1)))
+    today = vn_today()
+    curr_ym = today.strftime("%Y-%m")
+    now = vn_now()
+
+    bill = MonthlyFixedBill(
+        user_id=user_id,
+        title=clean_title,
+        icon=(payload.icon or "📌").strip() or "📌",
+        monthly_amount=amt,
+        due_day=due_d,
+        reserved_amount=0.0,
+        reserved_month=_next_month_ym(curr_ym) if payload.is_paid_this_month else curr_ym,
+        last_paid_month=curr_ym if payload.is_paid_this_month else None,
+        auto_remind=True,
+        is_active=True,
+        note=(payload.note or "").strip() or None,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(bill)
+    db.commit()
+    db.refresh(bill)
+    return format_monthly_fixed_bill(bill, ref_date=today)
+
+
+@router.put("/fixed-bills/{bill_id}", response_model=MonthlyFixedBillResponse)
+def update_monthly_fixed_bill(
+    bill_id: int,
+    payload: MonthlyFixedBillUpdate,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    bill = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == bill_id, MonthlyFixedBill.is_active == True).first()
+    if not bill:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khoản phí cố định!")
+    _verify_resource_ownership(bill, user)
+
+    today = vn_today()
+    curr_ym = today.strftime("%Y-%m")
+    if payload.title is not None and payload.title.strip():
+        bill.title = payload.title.strip()[:120]
+    if payload.icon is not None and payload.icon.strip():
+        bill.icon = payload.icon.strip()[:10]
+    if payload.monthly_amount is not None:
+        bill.monthly_amount = _validate_positive_money(payload.monthly_amount, "Số tiền cố định hằng tháng")
+    if payload.due_day is not None:
+        bill.due_day = max(1, min(31, int(payload.due_day)))
+    if payload.is_paid_this_month is not None:
+        if payload.is_paid_this_month:
+            bill.last_paid_month = curr_ym
+        elif bill.last_paid_month == curr_ym:
+            bill.last_paid_month = None
+    if payload.auto_remind is not None:
+        bill.auto_remind = bool(payload.auto_remind)
+    if payload.note is not None:
+        bill.note = payload.note.strip() or None
+    bill.updated_at = vn_now()
+    db.commit()
+    db.refresh(bill)
+    return format_monthly_fixed_bill(bill, ref_date=today)
+
+
+@router.delete("/fixed-bills/{bill_id}")
+def delete_monthly_fixed_bill(
+    bill_id: int,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """Xóa khoản phí cố định hằng tháng; nếu đang giữ tiền chưa đóng thì hoàn trả lại về Ví."""
+    bill = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == bill_id).first()
+    if not bill:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khoản phí cố định!")
+    _verify_resource_ownership(bill, user)
+
+    now = vn_now()
+    refunded = round(max(0.0, float(bill.reserved_amount or 0)), 0)
+    if refunded > 0:
+        jars = _get_or_create_default_jars(db, bill.user_id)
+        living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+        if living_jar:
+            living_jar.current_balance = round(float(living_jar.current_balance or 0) + refunded, 0)
+            living_jar.updated_at = now
+            db.add(JarTransaction(
+                jar_id=living_jar.id,
+                user_id=bill.user_id,
+                amount=refunded,
+                transaction_type="FIXED_BILL_REFUND",
+                category="phi_co_dinh",
+                description=f"Hoàn tiền đang giữ của khoản '{bill.title}' về Ví",
+                transaction_time=now,
+            ))
+    title_copy = bill.title
+    db.delete(bill)
+    db.commit()
+    return {
+        "status": "success",
+        "refunded_to_wallet": refunded,
+        "message": f"Đã xóa khoản cố định '{title_copy}'" + (f" và hoàn +{int(refunded):,}đ về Ví!" if refunded > 0 else "!"),
+    }
+
+
+@router.post("/fixed-bills/{bill_id}/reserve", response_model=MonthlyFixedBillResponse)
+def reserve_money_for_fixed_bill(
+    bill_id: int,
+    payload: Optional[MonthlyFixedBillReserveRequest] = None,
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """
+    🔒 Trích tiền từ Số Tiền Hiện Có (Ví) cất giữ riêng cho khoản Phí cố định hằng tháng
+    (hỗ trợ cất giữ trước cả cho kỳ đầu tháng sau như 01/01!).
+    """
+    bill = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == bill_id, MonthlyFixedBill.is_active == True).first()
+    if not bill:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khoản phí cố định!")
+    _verify_resource_ownership(bill, user)
+
+    today = vn_today()
+    info = format_monthly_fixed_bill(bill, ref_date=today)
+    if info.remaining_to_reserve <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Khoản '{bill.title}' đã được cất giữ đủ {int(bill.monthly_amount):,}đ cho kỳ {info.target_cycle_ym} rồi!",
+        )
+
+    req_amt = round(float(payload.amount), 0) if (payload and payload.amount) else info.remaining_to_reserve
+    if req_amt <= 0:
+        raise HTTPException(status_code=400, detail="Số tiền cất giữ phải lớn hơn 0đ!")
+    reserve_amt = min(req_amt, info.remaining_to_reserve)
+
+    jars = _get_or_create_default_jars(db, bill.user_id)
+    living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+    if not living_jar:
+        raise HTTPException(status_code=400, detail="Chưa có Ví thực tế để trích tiền giữ chỗ!")
+
+    living_bal = round(float(living_jar.current_balance or 0), 0)
+    if living_bal < reserve_amt:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Số Tiền Hiện Có trong Ví ({int(living_bal):,}đ) chưa đủ để cất giữ {int(reserve_amt):,}đ cho '{bill.title}'. Hãy nhập khoản thu/ca chạy trước hoặc trích một phần nhỏ hơn nhé!",
+        )
+
+    now = vn_now()
+    living_jar.current_balance = round(living_bal - reserve_amt, 0)
+    living_jar.updated_at = now
+    bill.reserved_amount = round(float(bill.reserved_amount or 0) + reserve_amt, 0)
+    bill.reserved_month = info.target_cycle_ym
+    bill.updated_at = now
+
+    db.add(JarTransaction(
+        jar_id=living_jar.id,
+        user_id=bill.user_id,
+        amount=-reserve_amt,
+        transaction_type="FIXED_BILL_RESERVE",
+        category="phi_co_dinh",
+        description=f"🔒 Cất giữ phí cố định ({info.target_cycle_ym}): {bill.title}",
+        transaction_time=now,
+    ))
+    db.commit()
+    db.refresh(bill)
+    return format_monthly_fixed_bill(bill, ref_date=today)
+
+
+@router.post("/fixed-bills/{bill_id}/pay")
+def pay_monthly_fixed_bill(
+    bill_id: int,
+    allow_shortfall_sync: bool = Query(False, description="Tự bù phần tiền có sẵn ngoài sổ nếu Ví hiện tại không đủ"),
+    db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_current_user_optional),
+):
+    """
+    ✅ Thanh toán khoản phí cố định cho kỳ hiện tại (hoặc kỳ sắp tới nếu tháng này đã đóng):
+    - Ưu tiên dùng tiền đã cất giữ riêng (`reserved_amount`) để KHÔNG trừ lẹm vào Ví lần 2!
+    - Chỉ phần còn thiếu mới trừ từ Số Tiền Hiện Có.
+    """
+    bill = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == bill_id, MonthlyFixedBill.is_active == True).first()
+    if not bill:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khoản phí cố định!")
+    _verify_resource_ownership(bill, user)
+
+    today = vn_today()
+    info = format_monthly_fixed_bill(bill, ref_date=today)
+    amt = info.monthly_amount
+    used_reserved = min(amt, info.reserved_amount)
+    extra_from_wallet = max(0.0, round(amt - used_reserved, 0))
+
+    jars = _get_or_create_default_jars(db, bill.user_id)
+    living_jar = next((j for j in jars if j.jar_type == "LIVING"), jars[0] if jars else None)
+    living_bal = round(float(living_jar.current_balance or 0), 0) if living_jar else 0.0
+
+    if extra_from_wallet > 0 and living_bal < extra_from_wallet and not allow_shortfall_sync:
+        shortfall = round(extra_from_wallet - max(0.0, living_bal), 0)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"SHORTFALL:{int(shortfall)}|Khoản '{bill.title}' cần trừ thêm {int(extra_from_wallet):,}đ nhưng Ví trên sổ chỉ còn {int(living_bal):,}đ "
+                f"(bị âm -{int(shortfall):,}đ so với Ví). Bạn có quên nhập khoản tiền mới nhận được không?"
+            ),
+        )
+
+    now = vn_now()
+    if extra_from_wallet > 0 and living_jar:
+        if living_bal < extra_from_wallet:
+            shortfall = round(extra_from_wallet - max(0.0, living_bal), 0)
+            db.add(JarTransaction(
+                jar_id=living_jar.id,
+                user_id=bill.user_id,
+                amount=shortfall,
+                transaction_type="BALANCE_SYNC",
+                category="dong_bo_so_du",
+                description=f"Bù khoản thu có sẵn ngoài sổ để đóng '{bill.title}'",
+                transaction_time=now,
+            ))
+            living_jar.current_balance = 0.0
+        else:
+            living_jar.current_balance = round(living_bal - extra_from_wallet, 0)
+        living_jar.updated_at = now
+        db.add(JarTransaction(
+            jar_id=living_jar.id,
+            user_id=bill.user_id,
+            amount=-extra_from_wallet,
+            transaction_type="EXPENSE",
+            category="phi_co_dinh",
+            description=f"Thanh toán phí cố định ({info.target_cycle_ym}): {bill.title}"
+            + (f" (Đã dùng {int(used_reserved):,}đ cất sẵn)" if used_reserved > 0 else ""),
+            transaction_time=now,
+        ))
+
+    bill.reserved_amount = max(0.0, round(info.reserved_amount - used_reserved, 0))
+    bill.last_paid_month = info.target_cycle_ym
+    bill.reserved_month = _next_month_ym(info.target_cycle_ym)
+    bill.updated_at = now
+    db.commit()
+    db.refresh(bill)
+
+    return {
+        "status": "success",
+        "paid_cycle": info.target_cycle_ym,
+        "used_reserved": used_reserved,
+        "deducted_from_wallet": extra_from_wallet,
+        "wallet_balance": round(float(living_jar.current_balance or 0), 0) if living_jar else 0.0,
+        "bill": format_monthly_fixed_bill(bill, ref_date=today),
+        "message": (
+            f"✅ Đã thanh toán '{bill.title}' kỳ {info.target_cycle_ym} ({int(amt):,}đ"
+            + (f", trích từ ngăn giữ sẵn {int(used_reserved):,}đ" if used_reserved > 0 else "")
+            + ")!"
+        ),
     }
 
 

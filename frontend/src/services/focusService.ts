@@ -381,6 +381,23 @@ export interface CashflowCategoryStat {
   count: number
 }
 
+export interface MonthlyFixedBill {
+  id: number
+  title: string
+  icon: string
+  monthly_amount: number
+  due_day: number
+  is_paid_this_month: boolean
+  target_cycle_ym: string
+  reserved_amount: number
+  remaining_to_reserve: number
+  next_due_date: string
+  days_until_due: number
+  last_paid_month?: string | null
+  auto_remind?: boolean
+  note?: string | null
+}
+
 export interface DailyCashflowResponse {
   date: string
   period?: 'day' | 'week' | 'month'
@@ -396,6 +413,11 @@ export interface DailyCashflowResponse {
   today_net: number
   living_jar_id?: number | null
   living_jar_balance: number
+  fixed_bills?: MonthlyFixedBill[]
+  fixed_bills_reserved_total?: number
+  fixed_bills_unpaid_this_month_total?: number
+  fixed_bills_upcoming_needed_total?: number
+  free_spendable_balance?: number
   category_breakdown?: CashflowCategoryStat[]
   transactions: JarTransaction[]
 }
@@ -1303,6 +1325,42 @@ export const focusService = {
     data: { amount?: number; category?: string; description?: string }
   ): Promise<JarTransaction> => {
     const res = await api.put(`/finance/transactions/${txId}`, data)
+    return res.data
+  },
+
+  getFixedBills: async (): Promise<MonthlyFixedBill[]> => {
+    const res = await api.get('/finance/fixed-bills')
+    return res.data
+  },
+
+  createFixedBill: async (data: {
+    title: string
+    monthly_amount: number
+    due_day?: number
+    icon?: string
+    is_paid_this_month?: boolean
+  }): Promise<MonthlyFixedBill> => {
+    const res = await api.post('/finance/fixed-bills', data)
+    return res.data
+  },
+
+  deleteFixedBill: async (billId: number): Promise<{ status: string; message: string }> => {
+    const res = await api.delete(`/finance/fixed-bills/${billId}`)
+    return res.data
+  },
+
+  reserveFixedBill: async (billId: number, amount?: number): Promise<MonthlyFixedBill> => {
+    const res = await api.post(`/finance/fixed-bills/${billId}/reserve`, amount ? { amount } : {})
+    return res.data
+  },
+
+  payFixedBill: async (
+    billId: number,
+    allowShortfallSync = false
+  ): Promise<{ status: string; message: string; bill: MonthlyFixedBill }> => {
+    const res = await api.post(`/finance/fixed-bills/${billId}/pay`, null, {
+      params: { allow_shortfall_sync: allowShortfallSync },
+    })
     return res.data
   },
 

@@ -724,6 +724,29 @@ class TelegramPomodoroTimer(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class MonthlyFixedBill(Base):
+    """Khoản chi phí cố định bắt buộc hằng tháng (VD: 135k AI hạn 1/1, 120k 4G hạn 15...)."""
+    __tablename__ = "monthly_fixed_bills"
+    __table_args__ = (
+        Index("idx_fixed_bills_user_active", "user_id", "is_active"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    title = Column(String, nullable=False)
+    icon = Column(String, default="📌")
+    monthly_amount = Column(Float, nullable=False, default=0.0)
+    due_day = Column(Integer, nullable=True, default=1)  # Ngày đến hạn hằng tháng (1..31)
+    reserved_amount = Column(Float, default=0.0)         # Tiền đã cất giữ riêng từ Ví để chờ đóng
+    reserved_month = Column(String, nullable=True)       # Kỳ "YYYY-MM" đang được giữ tiền
+    last_paid_month = Column(String, nullable=True)      # Kỳ "YYYY-MM" gần nhất đã thanh toán xong
+    auto_remind = Column(Boolean, default=True)
+    is_active = Column(Boolean, default=True)
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+
 
 
 

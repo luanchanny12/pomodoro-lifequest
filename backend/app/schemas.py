@@ -1366,6 +1366,46 @@ class CashflowCategoryStat(BaseModel):
     count: int = 0
 
 
+class MonthlyFixedBillCreate(BaseModel):
+    title: str
+    icon: Optional[str] = "📌"
+    monthly_amount: float
+    due_day: Optional[int] = 1
+    is_paid_this_month: Optional[bool] = False
+    note: Optional[str] = None
+
+
+class MonthlyFixedBillUpdate(BaseModel):
+    title: Optional[str] = None
+    icon: Optional[str] = None
+    monthly_amount: Optional[float] = None
+    due_day: Optional[int] = None
+    is_paid_this_month: Optional[bool] = None
+    auto_remind: Optional[bool] = None
+    note: Optional[str] = None
+
+
+class MonthlyFixedBillReserveRequest(BaseModel):
+    amount: Optional[float] = None  # Bỏ trống = tự trích đủ phần còn thiếu của kỳ sắp tới
+
+
+class MonthlyFixedBillResponse(BaseModel):
+    id: int
+    title: str
+    icon: str = "📌"
+    monthly_amount: float
+    due_day: int = 1
+    is_paid_this_month: bool = False
+    target_cycle_ym: str                 # Kỳ đang gom tiền / sắp đóng (VD "2026-12" hoặc "2027-01")
+    reserved_amount: float = 0.0         # Tiền đã cất riêng chờ đóng cho kỳ target_cycle_ym
+    remaining_to_reserve: float = 0.0    # Phần còn thiếu để gom đủ 100% kỳ target_cycle_ym
+    next_due_date: str                   # Ngày đến hạn tiếp theo "YYYY-MM-DD" (VD "2027-01-01")
+    days_until_due: int = 0
+    last_paid_month: Optional[str] = None
+    auto_remind: bool = True
+    note: Optional[str] = None
+
+
 class DailyCashflowResponse(BaseModel):
     date: str
     period: str = "day"
@@ -1381,6 +1421,11 @@ class DailyCashflowResponse(BaseModel):
     today_net: float = 0.0
     living_jar_id: Optional[int] = None
     living_jar_balance: float = 0.0
+    fixed_bills: List[MonthlyFixedBillResponse] = []
+    fixed_bills_reserved_total: float = 0.0
+    fixed_bills_unpaid_this_month_total: float = 0.0
+    fixed_bills_upcoming_needed_total: float = 0.0
+    free_spendable_balance: float = 0.0
     category_breakdown: List[CashflowCategoryStat] = []
     transactions: List[JarTransactionResponse] = []
 

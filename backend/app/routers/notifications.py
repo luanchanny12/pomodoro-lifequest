@@ -585,6 +585,41 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 deadlines=deadlines,
                 today_vn=today_vn,
             )
+            if setting.user_id:
+                try:
+                    from app.models import MonthlyFixedBill
+                    from app.routers.focus.finance_jars import format_monthly_fixed_bill
+
+                    raw_fbs = (
+                        db.query(MonthlyFixedBill)
+                        .filter(
+                            MonthlyFixedBill.user_id == setting.user_id,
+                            MonthlyFixedBill.is_active == True,
+                            MonthlyFixedBill.auto_remind == True,
+                        )
+                        .all()
+                    )
+                    due_soon_lines = []
+                    for r_fb in raw_fbs:
+                        fb_st = format_monthly_fixed_bill(r_fb, ref_date=today_vn)
+                        if (not fb_st.is_paid_this_month and fb_st.days_until_due <= 2) or (0 <= fb_st.days_until_due <= 2):
+                            d_tag = "HÔM NAY" if fb_st.days_until_due == 0 else (
+                                f"còn {fb_st.days_until_due} ngày ({fb_st.next_due_date[8:10]}/{fb_st.next_due_date[5:7]})"
+                                if fb_st.days_until_due > 0
+                                else f"quá hạn {abs(fb_st.days_until_due)} ngày"
+                            )
+                            res_tag = (
+                                f"đã giữ sẵn đủ {int(fb_st.reserved_amount):,}đ ✅"
+                                if fb_st.remaining_to_reserve <= 0
+                                else f"đang giữ {int(fb_st.reserved_amount):,}đ, còn thiếu {int(fb_st.remaining_to_reserve):,}đ"
+                            )
+                            due_soon_lines.append(
+                                f"  • {fb_st.icon} <b>{fb_st.title}</b> (<code>{int(fb_st.monthly_amount):,}đ</code>) — Hạn: <b>{d_tag}</b> ({res_tag})"
+                            )
+                    if due_soon_lines:
+                        msg += "\n\n📌 <b>SẮP ĐẾN HẠN PHÍ CỐ ĐỊNH HẰNG THÁNG:</b>\n" + "\n".join(due_soon_lines)
+                except Exception:
+                    pass
             try:
                 send_telegram_msg(bot_token, chat_id, msg)
                 if morning_due:

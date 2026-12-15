@@ -19,6 +19,7 @@ from app.models import (
     FinancialSubGoal,
     GigShiftPlan,
     JarTransaction,
+    MonthlyFixedBill,
     NotificationSetting,
     Player,
     SchoolClassAttendance,
@@ -511,6 +512,28 @@ def build_user_live_context(
     else:
         sections.append("\n[TÀI CHÍNH & CÁC HŨ CỦA TÀI KHOẢN]:\n- Tài khoản chưa khởi tạo hũ tài chính nào.")
 
+    # 3b. Các khoản Phí cố định bắt buộc hằng tháng (VD: 135k Gói AI hạn 1/1, 120k 4G hạn 15...)
+    fixed_bills = (
+        db.query(MonthlyFixedBill)
+        .filter(MonthlyFixedBill.user_id == uid, MonthlyFixedBill.is_active == True)
+        .order_by(MonthlyFixedBill.due_day.asc(), MonthlyFixedBill.id.asc())
+        .all()
+    )
+    if fixed_bills:
+        from app.routers.focus.finance_jars import format_monthly_fixed_bill
+
+        fb_lines = []
+        for fb in fixed_bills:
+            f_info = format_monthly_fixed_bill(fb, ref_date=today)
+            st_month = "✅ Đã đóng kỳ này" if f_info.is_paid_this_month else "⏳ CHƯA ĐÓNG kỳ này"
+            fb_lines.append(
+                f"- {f_info.icon} {f_info.title}: {int(f_info.monthly_amount):,}đ/tháng (Hạn ngày {f_info.due_day:02d} • Hạn kế tiếp {f_info.next_due_date}, còn {f_info.days_until_due} ngày) "
+                f"| Trạng thái tháng hiện tại: {st_month} | 🔒 Đã cất giữ cho kỳ {f_info.target_cycle_ym}: {int(f_info.reserved_amount):,}đ / {int(f_info.monthly_amount):,}đ (còn cần gom {int(f_info.remaining_to_reserve):,}đ)"
+            )
+        sections.append("\n[PHÍ CỐ ĐỊNH HẰNG THÁNG (GIỮ TIỀN ĐỊNH KỲ TRÊN WEB)]:\n" + "\n".join(fb_lines))
+    else:
+        sections.append("\n[PHÍ CỐ ĐỊNH HẰNG THÁNG]:\n- Chưa cài khoản phí cố định hằng tháng nào.")
+
     start_today_dt = datetime.datetime.combine(today, datetime.time.min)
     all_today_txs = (
         db.query(JarTransaction)
@@ -642,6 +665,9 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
                             "ADD_GIG_SHIFT",
                             "COMPLETE_GIG_SHIFT",
                             "ALLOCATE_TO_GOAL",
+                            "ADD_FIXED_BILL",
+                            "RESERVE_FIXED_BILL",
+                            "PAY_FIXED_BILL",
                             "LOG_STUDY_SESSION",
                             "START_POMODORO",
                             "MARK_CLASS_ATTENDANCE",
@@ -651,6 +677,7 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
                     "amount": {"type": "number"},
                     "hours": {"type": "number"},
                     "minutes": {"type": "integer"},
+                    "due_day": {"type": "integer"},
                     "target_jar": {"type": "string"},
                     "attendance_status": {"type": "string"},
                     "date": {"type": "string"},
@@ -703,6 +730,11 @@ def call_gemini_telegram_agent(
         f"  2) Lên lịch ca chạy cho ngày tới (VD: 'mai lên ca chạy 10h-14h kiếm 400k đóng quỹ bóng'): dùng `ADD_GIG_SHIFT`.\n"
         f"  3) Báo **Số tiền hiện có** thực tế đang cầm (VD: 'hiện có 770k', 'trong tài khoản còn 100k tiền mặt còn 18k', hoặc 'giờ không còn nghìn nào / hết sạch tiền rồi'): dùng `SET_JAR_BALANCE` (`amount: 770000` hoặc `118000` hoặc `0`, `target_jar: 'LIVING'`).\n"
         f"  4) Báo tiêu tiền MỚI (1 hoặc nhiều khoản MỚI trong tin nhắn hiện tại, VD: 'tiêu 100k uống nước 50k hộp cóc'): tách đủ từng khoản `LOG_EXPENSE`.\n"
+        f"     • ĐẶC BIỆT KHI CHI VƯỢT SỐ DƯ VÍ TRÊN SỔ (LỆCH ÂM): Nếu tổng tiền chi mới lớn hơn `💰 SỐ TIỀN HIỆN CÓ` đang ghi trong hồ sơ (làm số dư bị âm so với Ví trên sổ), trong `reply` hãy nhắc khéo thật tự nhiên: *'Khoản này trừ đi là đang bị âm so với số dư Ví trên sổ đó {friendly_name}, {friendly_name} ngẫm xem có quên nhập khoản tiền nào vừa nhận được (chạy ship, tiền mặt có sẵn, ai chuyển...) hay gõ nhầm số tiền không nhé?'*\n"
+        f"  4b) Quản lý **Phí cố định hằng tháng** (VD: 135k Gói AI hạn mùng 1, 120k 4G hạn 15):\n"
+        f"     • Thêm khoản cố định mới: dùng `ADD_FIXED_BILL` (`title`, `amount`, `due_day`).\n"
+        f"     • Trích tiền từ Ví cất giữ riêng để tới hạn luôn có tiền đóng (VD: 'cất riêng 135k giữ tiền đóng AI kỳ 1/1'): dùng `RESERVE_FIXED_BILL` (`title`, `amount`). Khi {friendly_name} vừa kiếm được tiền chạy ship mà trong hồ sơ có khoản cố định sắp tới hạn còn `cần gom > 0đ`, hãy gợi ý trích cất giữ luôn!\n"
+        f"     • Báo đã đóng khoản phí cố định tháng này (VD: 'vừa đóng 135k tiền AI tháng này rồi'): dùng `PAY_FIXED_BILL` (`title`, `amount`).\n"
         f"- CẤM GHI TRÙNG LỊCH SỬ CŨ: CHỈ sinh `actions` cho khoản tiền / công việc MỚI người dùng vừa báo ở tin nhắn cuối cùng (hoặc khi họ xác nhận gợi ý chưa ghi ngay trước đó). TUYỆT ĐỐI CẤM tạo lại `LOG_EXPENSE` / `LOG_INCOME` cho các khoản cũ ở những tin nhắn trước đã có nhãn `[HỆ THỐNG ĐÃ GHI SỔ XONG Ở LƯỢT NÀY]`!\n"
         f"  5) Báo thu nhập khác (lương, thưởng, phụ cấp... không phải ca chạy ship): dùng `LOG_INCOME`.\n"
         f"  6) Trích từ Số Tiền Hiện Có bỏ vào Hũ tiết kiệm hoặc Mục tiêu con (VD: 'trích 200k góp vào quỹ mua giày cho bố'): dùng `ALLOCATE_TO_GOAL`.\n"
@@ -1635,7 +1667,7 @@ def execute_single_ai_action(
         db.refresh(tx)
         invalidate_user_cache(user)
         bal_note = (
-            "Ví hiện còn 0đ — đã tiêu hết, không để âm ảo"
+            f"lệch âm -{int(abs(raw_after)):,}đ so với Ví trên sổ -> tạm neo Ví 0đ chờ đối chiếu"
             if raw_after < 0
             else f"còn {int(target_jar.current_balance):,}đ"
         )
@@ -1644,6 +1676,7 @@ def execute_single_ai_action(
             "type": "LOG_EXPENSE",
             "record_id": tx.id,
             "sync_tx_id": sync_tx.id if sync_tx else None,
+            "wallet_shortfall": abs(raw_after) if raw_after < 0 else 0.0,
             "prev_balance": prev_bal,
             "jar_id": target_jar.id,
             "amount": amt,
@@ -2123,6 +2156,166 @@ def execute_single_ai_action(
             "summary": f"{label_vn} môn '{matched_sc.course_name}' ({c_date.strftime('%d/%m')}) trên Thời khóa biểu Web",
         }
 
+    if act_type == "ADD_FIXED_BILL":
+        amt = round(abs(float(action.get("amount") or 0)), 0)
+        if amt <= 0 or amt > 500_000_000:
+            return None
+        due_d = max(1, min(31, int(action.get("due_day") or 1)))
+        title = (raw_title or "Phí cố định hằng tháng")[:120]
+        icon = "🤖" if "ai" in title.lower() else ("📶" if "4g" in title.lower() or "mạng" in title.lower() else "📌")
+        bill = MonthlyFixedBill(
+            user_id=uid,
+            title=title,
+            icon=icon,
+            monthly_amount=amt,
+            due_day=due_d,
+            reserved_amount=0.0,
+            reserved_month=today.strftime("%Y-%m"),
+            last_paid_month=None,
+            auto_remind=True,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(bill)
+        db.commit()
+        db.refresh(bill)
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "ADD_FIXED_BILL",
+            "record_id": bill.id,
+            "summary": f"Đã thêm Phí cố định hằng tháng: {icon} {bill.title} ({int(amt):,}đ/tháng • hạn ngày {due_d:02d})",
+        }
+
+    if act_type in ("RESERVE_FIXED_BILL", "PAY_FIXED_BILL"):
+        from app.routers.focus.finance_jars import _next_month_ym, format_monthly_fixed_bill
+
+        bills = (
+            db.query(MonthlyFixedBill)
+            .filter(MonthlyFixedBill.user_id == uid, MonthlyFixedBill.is_active == True)
+            .all()
+        )
+        if not bills:
+            return None
+        matched_b = None
+        nt = _normalize_task_title(raw_title) if raw_title else ""
+        for b in bills:
+            nb = _normalize_task_title(b.title)
+            if nt and nb and (nt in nb or nb in nt):
+                matched_b = b
+                break
+        if not matched_b and len(bills) == 1:
+            matched_b = bills[0]
+        if not matched_b:
+            return None
+
+        f_info = format_monthly_fixed_bill(matched_b, ref_date=today)
+        living = _ensure_living_jar(db, uid)
+
+        if act_type == "RESERVE_FIXED_BILL":
+            req_amt = round(abs(float(action.get("amount") or f_info.remaining_to_reserve)), 0)
+            res_amt = min(req_amt, f_info.remaining_to_reserve) if f_info.remaining_to_reserve > 0 else 0.0
+            if res_amt <= 0:
+                return None
+            living_bal = round(float(living.current_balance or 0), 0)
+            if living_bal < res_amt:
+                return None
+            prev_res = float(matched_b.reserved_amount or 0)
+            prev_res_m = matched_b.reserved_month
+            living.current_balance = round(living_bal - res_amt, 0)
+            living.updated_at = now
+            matched_b.reserved_amount = round(prev_res + res_amt, 0)
+            matched_b.reserved_month = f_info.target_cycle_ym
+            matched_b.updated_at = now
+            tx = JarTransaction(
+                jar_id=living.id,
+                user_id=uid,
+                amount=-res_amt,
+                transaction_type="FIXED_BILL_RESERVE",
+                category="phi_co_dinh",
+                description=f"🔒 Cất giữ phí cố định ({f_info.target_cycle_ym}): {matched_b.title}",
+                transaction_time=now,
+            )
+            db.add(tx)
+            db.commit()
+            db.refresh(tx)
+            invalidate_user_cache(user)
+            return {
+                "status": "EXECUTED",
+                "type": "RESERVE_FIXED_BILL",
+                "record_id": tx.id,
+                "bill_id": matched_b.id,
+                "jar_id": living.id,
+                "amount": res_amt,
+                "prev_reserved": prev_res,
+                "prev_reserved_month": prev_res_m,
+                "summary": f"Đã cất giữ riêng {int(res_amt):,}đ cho '{matched_b.title}' kỳ {f_info.target_cycle_ym} (Ví rảnh còn {int(living.current_balance):,}đ)",
+            }
+
+        # PAY_FIXED_BILL
+        used_res = min(f_info.monthly_amount, f_info.reserved_amount)
+        extra_wallet = max(0.0, round(f_info.monthly_amount - used_res, 0))
+        prev_paid_m = matched_b.last_paid_month
+        prev_res = float(matched_b.reserved_amount or 0)
+        prev_res_m = matched_b.reserved_month
+        prev_bal = round(float(living.current_balance or 0), 0)
+        sync_tx = None
+        exp_tx = None
+
+        if extra_wallet > 0:
+            raw_after = round(prev_bal - extra_wallet, 0)
+            if raw_after < 0:
+                sync_tx = JarTransaction(
+                    jar_id=living.id,
+                    user_id=uid,
+                    amount=abs(raw_after),
+                    transaction_type="BALANCE_SYNC",
+                    category="dong_bo_so_du",
+                    description=f"Bù khoản thu có sẵn ngoài sổ để đóng '{matched_b.title}'",
+                    transaction_time=now,
+                )
+                db.add(sync_tx)
+                db.flush()
+                living.current_balance = 0.0
+            else:
+                living.current_balance = raw_after
+            living.updated_at = now
+            exp_tx = JarTransaction(
+                jar_id=living.id,
+                user_id=uid,
+                amount=-extra_wallet,
+                transaction_type="EXPENSE",
+                category="phi_co_dinh",
+                description=f"Thanh toán phí cố định ({f_info.target_cycle_ym}): {matched_b.title}",
+                transaction_time=now,
+            )
+            db.add(exp_tx)
+            db.flush()
+
+        matched_b.reserved_amount = max(0.0, round(prev_res - used_res, 0))
+        matched_b.last_paid_month = f_info.target_cycle_ym
+        matched_b.reserved_month = _next_month_ym(f_info.target_cycle_ym)
+        matched_b.updated_at = now
+        db.commit()
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "PAY_FIXED_BILL",
+            "record_id": matched_b.id,
+            "exp_tx_id": exp_tx.id if exp_tx else None,
+            "sync_tx_id": sync_tx.id if sync_tx else None,
+            "wallet_shortfall": abs(round(prev_bal - extra_wallet, 0)) if (extra_wallet > 0 and prev_bal < extra_wallet) else 0.0,
+            "jar_id": living.id,
+            "prev_balance": prev_bal,
+            "prev_paid_month": prev_paid_m,
+            "prev_reserved": prev_res,
+            "prev_reserved_month": prev_res_m,
+            "summary": f"✅ Đã thanh toán '{matched_b.title}' kỳ {f_info.target_cycle_ym} ({int(f_info.monthly_amount):,}đ"
+            + (f", dùng {int(used_res):,}đ đã cất giữ sẵn" if used_res > 0 else "")
+            + ")",
+        }
+
     return None
 
 
@@ -2272,6 +2465,40 @@ def undo_executed_ai_actions(
             if tm and tm.status == "running":
                 tm.status = "cancelled"
                 undone_summaries.append(f"Đã hủy phiên bấm giờ '{tm.topic}'")
+        elif act_type == "ADD_FIXED_BILL":
+            fb = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == rec_id, MonthlyFixedBill.user_id == uid).first()
+            if fb:
+                undone_summaries.append(f"Đã xóa lại khoản phí cố định '{fb.title}'")
+                db.delete(fb)
+        elif act_type == "RESERVE_FIXED_BILL":
+            fb = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == item.get("bill_id"), MonthlyFixedBill.user_id == uid).first()
+            jar = db.query(FinancialJar).filter(FinancialJar.id == item.get("jar_id")).first()
+            amt = float(item.get("amount") or 0)
+            if jar:
+                jar.current_balance = round(float(jar.current_balance or 0) + amt, 0)
+            if fb:
+                fb.reserved_amount = float(item.get("prev_reserved", 0.0))
+                fb.reserved_month = item.get("prev_reserved_month")
+                undone_summaries.append(f"Đã trả {int(amt):,}đ cất giữ '{fb.title}' về lại Ví")
+            tx = db.query(JarTransaction).filter(JarTransaction.id == rec_id).first()
+            if tx:
+                db.delete(tx)
+        elif act_type == "PAY_FIXED_BILL":
+            fb = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == rec_id, MonthlyFixedBill.user_id == uid).first()
+            jar = db.query(FinancialJar).filter(FinancialJar.id == item.get("jar_id")).first()
+            if jar and "prev_balance" in item:
+                jar.current_balance = float(item["prev_balance"])
+            if fb:
+                fb.last_paid_month = item.get("prev_paid_month")
+                fb.reserved_amount = float(item.get("prev_reserved", 0.0))
+                fb.reserved_month = item.get("prev_reserved_month")
+                undone_summaries.append(f"Đã hoàn tác thanh toán '{fb.title}'")
+            for tid_key in ("exp_tx_id", "sync_tx_id"):
+                tid_v = item.get(tid_key)
+                if tid_v:
+                    t_row = db.query(JarTransaction).filter(JarTransaction.id == tid_v).first()
+                    if t_row:
+                        db.delete(t_row)
 
     if undone_summaries:
         db.commit()
@@ -2318,6 +2545,12 @@ def build_suggestion_button_label(actions: List[Dict[str, Any]]) -> str:
         return f"✅ Chốt ca chạy +{int(amt):,}đ" if amt > 0 else "✅ Chốt ca chạy"
     if act_type == "ALLOCATE_TO_GOAL":
         return f"✅ Trích góp {int(amt):,}đ" if amt > 0 else "✅ Góp vào mục tiêu"
+    if act_type == "ADD_FIXED_BILL":
+        return f"✅ Thêm phí tháng: {title or 'Mới'}"
+    if act_type == "RESERVE_FIXED_BILL":
+        return f"🔒 Cất giữ {int(amt):,}đ" if amt > 0 else "🔒 Cất giữ phí tháng"
+    if act_type == "PAY_FIXED_BILL":
+        return f"✅ Đóng phí: {title or 'Tháng này'}"
     if act_type == "DELETE_TASK":
         return "✅ Xóa việc này"
     if act_type == "LOG_STUDY_SESSION":
@@ -2513,9 +2746,44 @@ def handle_natural_telegram_conversation(
         meta_payload = {"mode": "SUGGESTED", "proposals": suggested_actions[:5]}
 
     full_reply_md = reply_raw
+    total_shortfall = round(
+        sum(float(it.get("wallet_shortfall") or 0) for it in executed_records),
+        0,
+    )
     if executed_records:
         summary_lines = "\n".join(f"⚡ `{it['summary']}`" for it in executed_records)
         full_reply_md = f"{reply_raw}\n\n{summary_lines}"
+        if total_shortfall > 0:
+            low_rep = reply_raw.lower()
+            already_warned = ("quên nhập" in low_rep or "nhầm" in low_rep or "thiếu" in low_rep) and "âm" in low_rep
+            if not already_warned:
+                full_reply_md += (
+                    f"\n\n🤔 **Khoản này đang bị âm `-{int(total_shortfall):,}đ` so với số dư Ví trên sổ đó {friendly_name}!**\n"
+                    f"{friendly_name} thử ngẫm xem **có quên nhập khoản tiền nào vừa nhận được** (chạy ship, tiền mặt có sẵn, ai chuyển khoản...) "
+                    f"hay **nhập nhầm số tiền chi** không nhé?\n"
+                    f"• *Nếu thực tế trong túi/TK vẫn còn dư tiền: bấm nút khai báo lại số dư bên dưới.*\n"
+                    f"• *Nếu đã tiêu hết sạch về `0đ`: cứ giữ nguyên (tui đã neo Ví dừng ở `0đ`, không để âm ảo).*\n"
+                    f"• *Nếu nhập nhầm số tiền: bấm `↩️ Hoàn tác` bên dưới nha!*"
+                )
+    elif suggested_actions and uid:
+        sug_exp_total = sum(
+            round(abs(float(a.get("amount") or 0)), 0)
+            for a in suggested_actions
+            if (a.get("type") or "").upper() == "LOG_EXPENSE"
+        )
+        if sug_exp_total > 0:
+            living_now_jar = db.query(FinancialJar).filter(
+                FinancialJar.user_id == uid, FinancialJar.jar_type == "LIVING"
+            ).first()
+            cur_w_bal = max(0.0, round(float(living_now_jar.current_balance or 0), 0)) if living_now_jar else 0.0
+            if sug_exp_total > cur_w_bal:
+                sug_shortfall = int(round(sug_exp_total - cur_w_bal, 0))
+                low_rep = reply_raw.lower()
+                if "quên nhập" not in low_rep and "nhầm" not in low_rep:
+                    full_reply_md += (
+                        f"\n\n🤔 **Lưu ý nhỏ:** Khoản chi này đang bị **âm `-{sug_shortfall:,}đ`** so với số tiền đang ghi trong Ví (`{int(cur_w_bal):,}đ`) đó {friendly_name}! "
+                        f"{friendly_name} xem có **quên nhập khoản tiền nào vừa nhận được** hay **nhầm số tiền** không trước khi bấm chốt nhé!"
+                    )
 
     assistant_row = TelegramChatMessage(
         user_id=uid,
@@ -2532,6 +2800,13 @@ def handle_natural_telegram_conversation(
     pomo_exec = next((it for it in executed_records if it.get("type") == "START_POMODORO" and it.get("timer_id")), None)
     if pomo_exec:
         reply_markup = build_pomodoro_control_keyboard(int(pomo_exec["timer_id"]))
+    elif executed_records and total_shortfall > 0:
+        reply_markup = {
+            "inline_keyboard": [
+                [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{assistant_row.id}"}],
+                [{"text": "💵 Báo lại tiền thực tế đang còn", "callback_data": "ask_sync_wallet"}],
+            ]
+        }
     elif executed_records:
         reply_markup = {
             "inline_keyboard": [

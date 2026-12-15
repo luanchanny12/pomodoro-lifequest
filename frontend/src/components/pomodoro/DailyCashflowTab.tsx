@@ -25,6 +25,7 @@ import {
   type DailyCashflowResponse,
   type FinancialJar,
   type JarTransaction,
+  type MonthlyFixedBill,
 } from '@/services/focusService'
 import { getLocalTodayYmd } from '@/utils/deadlineUtils'
 import { parseVietnameseMoney } from '@/utils/moneyUtils'
@@ -230,6 +231,96 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
 
   const parsedEntryAmount = parseVietnameseMoney(amountInput)
   const parsedWalletSync = parseVietnameseMoney(walletSyncInput)
+
+  const fixedBills: MonthlyFixedBill[] = cashflow?.fixed_bills ?? []
+  const freeSpendable = cashflow?.free_spendable_balance ?? Math.max(0, livingBalance)
+  const fixedReservedTotal = cashflow?.fixed_bills_reserved_total ?? 0
+  const expenseShortfall =
+    entryMode === 'expense' && Number.isFinite(parsedEntryAmount) && parsedEntryAmount > Math.max(0, livingBalance)
+      ? Math.round(parsedEntryAmount - Math.max(0, livingBalance))
+      : 0
+
+  const [busyBillId, setBusyBillId] = useState<number | null>(null)
+  const [showAddBill, setShowAddBill] = useState<boolean>(false)
+  const [newBillTitle, setNewBillTitle] = useState<string>('')
+  const [newBillAmount, setNewBillAmount] = useState<string>('')
+  const [newBillDay, setNewBillDay] = useState<string>('1')
+
+  const handleReserveBill = async (bill: MonthlyFixedBill) => {
+    setBusyBillId(bill.id)
+    try {
+      await focusService.reserveFixedBill(bill.id)
+      toast.success(`🔒 Đã cất giữ ${bill.remaining_to_reserve.toLocaleString('vi-VN')}đ cho ${bill.title} kỳ ${bill.target_cycle_ym}`)
+      await triggerFullRefresh()
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || err?.message || 'Không thể cất giữ tiền!')
+    } finally {
+      setBusyBillId(null)
+    }
+  }
+
+  const handlePayBill = async (bill: MonthlyFixedBill) => {
+    setBusyBillId(bill.id)
+    try {
+      const res = await focusService.payFixedBill(bill.id, false)
+      toast.success(res.message)
+      await triggerFullRefresh()
+    } catch (err: any) {
+      const detail: string = err?.response?.data?.detail || ''
+      if (detail.startsWith('SHORTFALL:')) {
+        const msg = detail.split('|')[1] || 'Ví trên sổ đang thiếu tiền!'
+        if (window.confirm(`${msg}\n\nBấm OK nếu thực tế bạn CÓ tiền (quên nhập thu) để hệ thống tự bù & đóng phí.`)) {
+          try {
+            const res2 = await focusService.payFixedBill(bill.id, true)
+            toast.success(res2.message)
+            await triggerFullRefresh()
+          } catch (e2: any) {
+            toast.error(e2?.response?.data?.detail || 'Không thể đóng phí!')
+          }
+        }
+      } else {
+        toast.error(detail || err?.message || 'Không thể đóng phí!')
+      }
+    } finally {
+      setBusyBillId(null)
+    }
+  }
+
+  const handleAddBill = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const amt = parseVietnameseMoney(newBillAmount)
+    if (!newBillTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
+      toast.error('Nhập tên khoản và số tiền/tháng hợp lệ (VD: 135k)!')
+      return
+    }
+    try {
+      await focusService.createFixedBill({
+        title: newBillTitle.trim(),
+        monthly_amount: amt,
+        due_day: Math.max(1, Math.min(31, Number(newBillDay) || 1)),
+      })
+      toast.success('Đã thêm khoản phí cố định hằng tháng!')
+      setNewBillTitle('')
+      setNewBillAmount('')
+      setShowAddBill(false)
+      await triggerFullRefresh()
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Không thể thêm khoản cố định!')
+    }
+  }
+
+  const handleDeleteBill = async (bill: MonthlyFixedBill) => {
+    setBusyBillId(bill.id)
+    try {
+      const res = await focusService.deleteFixedBill(bill.id)
+      toast.success(res.message)
+      await triggerFullRefresh()
+    } catch (err: any) {
+      toast.error(err?.response?.data?.detail || 'Không thể xóa!')
+    } finally {
+      setBusyBillId(null)
+    }
+  }
 
   const handleQuickSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -649,6 +740,85 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
           </div>
         </div>
       </div>
+
+      {/* ── KHỐI 1B: NGĂN GIỮ TIỀN PHÍ CỐ ĐỊNH HẰNG THÁNG (AI, 4G...) ── */}
+      <div className="rounded-2xl border border-indigo-200/80 dark:border-indigo-800/60 bg-indigo-50/60 dark:bg-indigo-950/25 p-3.5 space-y-2.5">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-xs font-extrabold text-indigo-700 dark:text-indigo-300">
+            📌 Phí Cố Định Hằng Tháng (giữ tiền không lo tiêu lẹm)
+          </span>
+          <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+            🔒 Đang giữ: {fixedReservedTotal.toLocaleString('vi-VN')}đ • ✅ Tiêu tự do: {freeSpendable.toLocaleString('vi-VN')}đ
+          </span>
+        </div>
+        {fixedBills.length === 0 && (
+          <p className="text-[11px] text-slate-500">Chưa có khoản cố định nào. Bấm “+ Thêm khoản” hoặc nhắn Bot Telegram.</p>
+        )}
+        {fixedBills.map((b) => (
+          <div
+            key={b.id}
+            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+          >
+            <div className="text-xs">
+              <div className="font-extrabold">
+                {b.icon} {b.title} — {b.monthly_amount.toLocaleString('vi-VN')}đ/tháng
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                {b.is_paid_this_month ? '✅ Đã đóng kỳ này' : '⏳ Chưa đóng kỳ này'} • Hạn kế tiếp{' '}
+                {b.next_due_date.slice(8, 10)}/{b.next_due_date.slice(5, 7)}/{b.next_due_date.slice(0, 4)} (còn {b.days_until_due} ngày) • 🔒 Giữ {b.reserved_amount.toLocaleString('vi-VN')}đ/{b.monthly_amount.toLocaleString('vi-VN')}đ
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {b.remaining_to_reserve > 0 && (
+                <button
+                  type="button"
+                  disabled={busyBillId === b.id}
+                  onClick={() => handleReserveBill(b)}
+                  className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg bg-indigo-600 text-white cursor-pointer disabled:opacity-50"
+                >
+                  🔒 Cất giữ {b.remaining_to_reserve.toLocaleString('vi-VN')}đ
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyBillId === b.id}
+                onClick={() => handlePayBill(b)}
+                className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg bg-emerald-600 text-white cursor-pointer disabled:opacity-50"
+              >
+                ✅ Đóng kỳ {b.target_cycle_ym}
+              </button>
+              <button
+                type="button"
+                disabled={busyBillId === b.id}
+                onClick={() => handleDeleteBill(b)}
+                className="p-1.5 text-slate-400 hover:text-rose-500 cursor-pointer"
+                title="Xóa khoản cố định"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        ))}
+        {showAddBill ? (
+          <form onSubmit={handleAddBill} className="flex flex-col sm:flex-row gap-2">
+            <input value={newBillTitle} onChange={(e) => setNewBillTitle(e.target.value)} placeholder="Tên (VD: Gói AI)" className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            <input value={newBillAmount} onChange={(e) => setNewBillAmount(e.target.value)} placeholder="135k" className="w-24 px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            <input value={newBillDay} onChange={(e) => setNewBillDay(e.target.value)} placeholder="Ngày" className="w-16 px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900" />
+            <button type="submit" className="px-3 py-2 text-xs font-bold rounded-lg bg-indigo-600 text-white cursor-pointer">Lưu</button>
+          </form>
+        ) : (
+          <button type="button" onClick={() => setShowAddBill(true)} className="text-[11px] font-bold text-indigo-600 dark:text-indigo-300 cursor-pointer">
+            + Thêm khoản cố định
+          </button>
+        )}
+      </div>
+
+      {/* Cảnh báo khi khoản chi đang nhập sẽ làm Ví bị âm / lệch */}
+      {expenseShortfall > 0 && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-700 p-3 text-xs text-amber-900 dark:text-amber-200">
+          🤔 Khoản chi này đang <b>âm -{expenseShortfall.toLocaleString('vi-VN')}đ</b> so với Ví hiện tại. Bạn có <b>quên nhập khoản tiền vừa nhận được</b> (chạy ship, tiền mặt...) hoặc <b>gõ nhầm số</b> không? Hãy chuyển sang “Ship / Thu” nhập khoản thu trước, hoặc sửa lại số tiền chi.
+        </div>
+      )}
 
       {/* ── KHỐI 2: KHUNG GHI NHANH 1 CHẠM GỘP CHUNG (GỌN CHO ĐIỆN THOẠI) ── */}
       <form

@@ -17,6 +17,7 @@ from app.models import (
     NotificationSetting,
     FinancialJar,
     JarTransaction,
+    MonthlyFixedBill,
     TetEarningPlan,
     GigShiftPlan,
     SchoolClassSchedule,
@@ -42,9 +43,9 @@ _webhook_active_cache: Dict[str, tuple] = {}  # token -> (checked_ts, has_webhoo
 MAIN_REPLY_KEYBOARD: Dict[str, Any] = {
     "keyboard": [
         [{"text": "📅 Lịch hôm nay"}, {"text": "💸 Thu chi hôm nay"}],
-        [{"text": "✅ Việc cần làm"}, {"text": "🏺 Hũ tài chính"}],
+        [{"text": "📌 Phí cố định"}, {"text": "🏺 Hũ tài chính"}],
         [{"text": "⏱️ Bấm giờ Pomo"}, {"text": "🛵 Ca chạy mục tiêu"}],
-        [{"text": "🌙 Chốt ngày"}, {"text": "🧠 Trí nhớ AI"}, {"text": "📋 Menu trợ giúp"}],
+        [{"text": "✅ Việc cần làm"}, {"text": "🌙 Chốt ngày"}, {"text": "🧠 Trí nhớ AI"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -57,6 +58,7 @@ BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
     {"command": "tuan", "description": "🗓️ Xem thời khóa biểu & lịch trình cả tuần"},
     {"command": "viec", "description": "✅ Xem & tick nhanh công việc cần làm hôm nay"},
     {"command": "thuchi", "description": "💸 Xem Số Tiền Hiện Có & thu - chi hôm nay"},
+    {"command": "phicodinh", "description": "📌 Giữ tiền & quản lý Phí cố định hằng tháng (AI, 4G...)"},
     {"command": "hu", "description": "🏺 Xem các Hũ tiết kiệm & Mục tiêu con"},
     {"command": "cachay", "description": "🛵 Xem lịch các ca chạy / ca làm mục tiêu"},
     {"command": "chotngay", "description": "🌙 Tổng kết chốt ngày & dời việc chưa xong sang mai"},
@@ -570,6 +572,51 @@ def process_telegram_update_payload(
             _dispatch_quick_view_command(db, token, chat_id, user_id, "apikey", edit_message_id=message_id)
             return {"ok": True}
 
+        # Nút hướng dẫn khai báo lại Số tiền hiện có khi Ví bị lệch âm: ask_sync_wallet
+        if data == "ask_sync_wallet":
+            from app.services.telegram_ai_service import resolve_friendly_first_name
+
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            friendly = resolve_friendly_first_name(user_obj)
+            answer_telegram_callback(token, cq_id)
+            send_telegram_interactive_msg(
+                token,
+                chat_id,
+                f"💵 <b>{friendly} đếm xem hiện tại trong Tài khoản + Tiền mặt đang còn bao nhiêu</b>, rồi nhắn thẳng cho tui 1 câu kiểu:\n"
+                f"• <i>\"Hiện số tiền đang có là 150k\"</i>\n"
+                f"• Hoặc nếu vừa nhớ ra khoản thu quên nhập: <i>\"Nãy chạy ship được thêm 200k ghi vào giúp tui\"</i>\n\n"
+                f"Tui sẽ khớp lại Ví trên Web ngay tức thì!",
+                reply_markup=MAIN_REPLY_KEYBOARD,
+            )
+            return {"ok": True}
+
+        # Nút 1 chạm Cất giữ / Thanh toán Phí cố định hằng tháng: resbill_<id> | paybill_<id>
+        fb_cb = re.match(r"^(resbill|paybill)_(\d+)$", data)
+        if fb_cb:
+            from app.routers.focus.finance_jars import (
+                pay_monthly_fixed_bill,
+                reserve_money_for_fixed_bill,
+            )
+
+            fb_act = fb_cb.group(1)
+            bid = int(fb_cb.group(2))
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            try:
+                if fb_act == "resbill":
+                    updated_fb = reserve_money_for_fixed_bill(bill_id=bid, payload=None, db=db, user=user_obj)
+                    answer_telegram_callback(
+                        token,
+                        cq_id,
+                        f"🔒 Đã cất giữ đủ {int(updated_fb.reserved_amount):,}đ cho {updated_fb.title}!",
+                    )
+                else:
+                    pay_res = pay_monthly_fixed_bill(bill_id=bid, allow_shortfall_sync=True, db=db, user=user_obj)
+                    answer_telegram_callback(token, cq_id, pay_res["message"][:180])
+                _dispatch_quick_view_command(db, token, chat_id, user_id, "phicodinh", edit_message_id=message_id)
+            except HTTPException as he:
+                answer_telegram_callback(token, cq_id, str(he.detail)[:180])
+            return {"ok": True}
+
         # Nút tương tác bản tin Chốt Ngày 22:00: ev_rollover_<YYYY-MM-DD> | ev_doneall_<YYYY-MM-DD>
         ev_cb = re.match(r"^ev_(rollover|doneall)_(\d{4}-\d{2}-\d{2})$", data)
         if ev_cb:
@@ -726,13 +773,22 @@ def process_telegram_update_payload(
                 chat_row.action_meta = json.dumps({"mode": "EXECUTED", "items": executed}, ensure_ascii=False)
                 db.commit()
                 summary_txt = "\n".join(f"✅ <code>{it['summary']}</code>" for it in executed) or "✅ Đã thực hiện xong!"
+                shortfall_sum = round(sum(float(it.get("wallet_shortfall") or 0) for it in executed), 0)
+                extra_warn_html = ""
+                kb_rows_confirm = [
+                    [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{chat_row.id}"}]
+                ]
+                if shortfall_sum > 0:
+                    extra_warn_html = (
+                        f"\n\n🤔 <b>Khoản này đang bị âm <code>-{int(shortfall_sum):,}đ</code> so với số dư Ví trên sổ đó {friendly_name}!</b>\n"
+                        f"<i>{friendly_name} thử kiểm tra xem có quên nhập khoản tiền nào vừa nhận được hay nhập nhầm số không nhé? (Tạm thời tui neo Ví dừng ở 0đ cho khỏi âm ảo).</i>"
+                    )
+                    kb_rows_confirm.append(
+                        [{"text": "💵 Báo lại tiền thực tế đang còn", "callback_data": "ask_sync_wallet"}]
+                    )
                 answer_telegram_callback(token, cq_id, f"Tui đã ghi sổ cho {friendly_name} rồi nha!")
-                undo_markup = {
-                    "inline_keyboard": [
-                        [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{chat_row.id}"}]
-                    ]
-                }
-                edit_telegram_msg(token, chat_id, message_id, f"{base_html}\n\n{summary_txt}", reply_markup=undo_markup)
+                undo_markup = {"inline_keyboard": kb_rows_confirm}
+                edit_telegram_msg(token, chat_id, message_id, f"{base_html}\n\n{summary_txt}{extra_warn_html}", reply_markup=undo_markup)
                 return {"ok": True}
 
             if ai_act == "skip":
@@ -1124,6 +1180,10 @@ def process_telegram_update_payload(
 
         if text_lower in ["/thuchi", "thu chi", "💸 thu chi hôm nay"]:
             _dispatch_quick_view_command(db, token, chat_id, user_id, "thuchi")
+            return {"ok": True}
+
+        if text_lower in ["/phicodinh", "phí cố định", "phi co dinh", "📌 phí cố định"]:
+            _dispatch_quick_view_command(db, token, chat_id, user_id, "phicodinh")
             return {"ok": True}
 
         if text_lower in ["/chotngay", "chốt ngày", "chot ngay", "🌙 chốt ngày"]:
@@ -1716,6 +1776,72 @@ def _dispatch_quick_view_command(
         kb_rows = []
         for idx, dk in enumerate(db_keys):
             kb_rows.append([{"text": f"🗑️ Gỡ key phụ {mask_api_key(dk)}", "callback_data": f"delkey_{idx}"}])
+        _deliver("\n".join(lines), inline_kb={"inline_keyboard": kb_rows} if kb_rows else None)
+        return
+
+    if cmd_key == "phicodinh":
+        from app.routers.focus.finance_jars import format_monthly_fixed_bill
+
+        _get_or_create_default_jars(db, user_id)
+        living_jar = db.query(FinancialJar).filter(
+            FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None),
+            FinancialJar.jar_type == "LIVING",
+        ).first()
+        wallet_bal = int(round(float(living_jar.current_balance or 0), 0)) if living_jar else 0
+
+        rows = (
+            db.query(MonthlyFixedBill)
+            .filter(
+                MonthlyFixedBill.user_id == user_id if user_id else MonthlyFixedBill.user_id.is_(None),
+                MonthlyFixedBill.is_active == True,
+            )
+            .order_by(MonthlyFixedBill.due_day.asc(), MonthlyFixedBill.id.asc())
+            .all()
+        )
+        fb_list = [format_monthly_fixed_bill(r, ref_date=today) for r in rows]
+        total_monthly = int(sum(x.monthly_amount for x in fb_list))
+        total_reserved = int(sum(x.reserved_amount for x in fb_list))
+
+        lines = [
+            f"📌 <b>NGĂN GIỮ TIỀN PHÍ CỐ ĐỊNH HẰNG THÁNG ({today.strftime('%m/%Y')}):</b>\n",
+            f"• 💰 <b>Ví hiện có:</b> <code>{wallet_bal:,}đ</code>",
+            f"• 🔒 <b>Đã cất giữ riêng chờ đóng:</b> <code>{total_reserved:,}đ</code> / Tổng định mức <code>{total_monthly:,}đ/tháng</code>\n",
+        ]
+        kb_rows = []
+        if fb_list:
+            for fb in fb_list:
+                paid_badge = f"✅ Đã đóng T{today.month:02d}" if fb.is_paid_this_month else f"⏳ Chưa đóng T{today.month:02d}"
+                due_dm = f"{fb.next_due_date[8:10]}/{fb.next_due_date[5:7]}/{fb.next_due_date[:4]}"
+                lines.append(
+                    f"{fb.icon} <b>{html.escape(fb.title)}</b> — <code>{int(fb.monthly_amount):,}đ/tháng</code>\n"
+                    f"   • Kỳ hiện tại: <b>{paid_badge}</b> | Hạn kế tiếp: <code>{due_dm}</code> (còn {fb.days_until_due} ngày)\n"
+                    f"   • 🔒 Đã giữ cho kỳ <code>{fb.target_cycle_ym}</code>: <code>{int(fb.reserved_amount):,}đ</code> / {int(fb.monthly_amount):,}đ"
+                )
+                row_btns: List[Dict[str, str]] = []
+                if fb.remaining_to_reserve > 0:
+                    row_btns.append(
+                        {
+                            "text": f"🔒 Cất giữ {int(fb.remaining_to_reserve):,}đ ({fb.title[:14]})",
+                            "callback_data": f"resbill_{fb.id}",
+                        }
+                    )
+                if not fb.is_paid_this_month or fb.days_until_due <= 7:
+                    row_btns.append(
+                        {
+                            "text": f"✅ Đóng kỳ {fb.target_cycle_ym} ({fb.title[:12]})",
+                            "callback_data": f"paybill_{fb.id}",
+                        }
+                    )
+                if row_btns:
+                    kb_rows.append(row_btns)
+            lines.append(
+                "\n💡 <i>Khi chạy ship có tiền, bấm <b>🔒 Cất giữ</b> để khóa riêng tiền này ra khỏi Ví tiêu hằng ngày — đến ngày gia hạn chắc chắn 100% có sẵn tiền đóng!</i>"
+            )
+        else:
+            lines.append(
+                "Hiện chưa có khoản phí cố định hằng tháng nào.\n"
+                "💡 <i>Nhắn cho tui kiểu: \"Thêm phí cố định hằng tháng 135k tiền AI hạn mùng 1\" để tui tạo ngay!</i>"
+            )
         _deliver("\n".join(lines), inline_kb={"inline_keyboard": kb_rows} if kb_rows else None)
         return
 
