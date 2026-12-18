@@ -1324,6 +1324,7 @@ class JarTransactionCreate(BaseModel):
     description: Optional[str] = None
     transaction_time: Optional[datetime.datetime] = None
     allow_negative: Optional[bool] = False
+    cumulative_only: Optional[bool] = False
 
 
 class DailyIncomeRequest(BaseModel):
@@ -1426,6 +1427,15 @@ class DailyCashflowResponse(BaseModel):
     fixed_bills_unpaid_this_month_total: float = 0.0
     fixed_bills_upcoming_needed_total: float = 0.0
     free_spendable_balance: float = 0.0
+    # Đối chiếu Thu - Chi cộng dồn (không bao giờ âm) gắn cạnh Hũ Tết
+    tet_jar_name: str = "Hũ Tiêu Tết"
+    tet_jar_earned_total: float = 0.0
+    tet_jar_target_amount: float = 0.0
+    total_earned_all_time: float = 0.0
+    month_income_total: float = 0.0
+    month_expense_total: float = 0.0
+    all_time_expense_total: float = 0.0
+    net_remaining_vs_tet: float = 0.0
     category_breakdown: List[CashflowCategoryStat] = []
     transactions: List[JarTransactionResponse] = []
 

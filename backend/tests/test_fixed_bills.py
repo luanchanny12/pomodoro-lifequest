@@ -61,3 +61,54 @@ def test_monthly_fixed_bills_reserve_pay_and_next_cycle(tg_ai_user):
     assert ok.status_code == 200
     cf3 = client.get("/api/finance/daily-cashflow", headers=headers).json()
     assert cf3["living_jar_balance"] == 0
+
+
+def test_cumulative_expense_never_negative_and_tet_comparison(tg_ai_user):
+    headers = tg_ai_user["headers"]
+    jars = client.get("/api/finance/jars", headers=headers).json()
+    tet_jar = next(j for j in jars if j["jar_type"] == "TET")
+    living_jar = next(j for j in jars if j["jar_type"] == "LIVING")
+    client.put(f"/api/finance/jars/{living_jar['id']}", headers=headers, json={"current_balance": 0})
+
+    r_inc = client.post(
+        "/api/finance/income",
+        json={"amount": 1000000, "jar_id": tet_jar["id"], "description": "Tiền chạy ship cất Hũ Tết"},
+        headers=headers,
+    )
+    assert r_inc.status_code == 200
+
+    # Ensure LIVING is 0đ, then log 2 cumulative expenses (50k + 120k)
+    r_exp1 = client.post(
+        "/api/finance/expense",
+        json={
+            "amount": 50000,
+            "jar_id": living_jar["id"],
+            "category": "an_uong",
+            "description": "Ăn phở sáng",
+            "cumulative_only": True,
+        },
+        headers=headers,
+    )
+    assert r_exp1.status_code == 200
+    assert r_exp1.json()["jar"]["current_balance"] == 0
+
+    r_exp2 = client.post(
+        "/api/finance/expense",
+        json={
+            "amount": 120000,
+            "jar_id": living_jar["id"],
+            "category": "khac",
+            "description": "Đăng ký 4G hằng tháng",
+            "cumulative_only": True,
+        },
+        headers=headers,
+    )
+    assert r_exp2.status_code == 200
+    assert r_exp2.json()["jar"]["current_balance"] == 0
+
+    cf = client.get("/api/finance/daily-cashflow", params={"period": "month"}, headers=headers).json()
+    assert cf["living_jar_balance"] == 0
+    assert cf["tet_jar_earned_total"] >= 1000000
+    assert cf["month_expense_total"] == 170000
+    assert cf["all_time_expense_total"] == 170000
+    assert cf["net_remaining_vs_tet"] == cf["tet_jar_earned_total"] - 170000

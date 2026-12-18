@@ -1414,6 +1414,16 @@ def _dispatch_quick_view_command(
         plan = db.query(TetEarningPlan).filter(
             TetEarningPlan.user_id == user_id if user_id else TetEarningPlan.user_id.is_(None)
         ).first()
+        from app.routers.focus.finance_jars import compute_cumulative_finance_summary
+
+        cum = compute_cumulative_finance_summary(db, user_id, ref_date=today)
+        lines.append("\n📊 <b>ĐỐI CHIẾU KIẾM ĐƯỢC vs ĐÃ CHI (CỘNG DỒN KHÔNG ÂM):</b>")
+        lines.append(f"• 💰 <b>{cum['tet_jar_name']} đã kiếm:</b> <code>{int(cum['tet_jar_earned_total']):,}đ</code>")
+        lines.append(
+            f"• 🧾 <b>Tổng đã chi:</b> Tháng {today.month}: <code>{int(cum['month_expense_total']):,}đ</code> "
+            f"| Toàn bộ: <code>{int(cum['all_time_expense_total']):,}đ</code>"
+        )
+        lines.append(f"• ⚖️ <b>Còn lại (Kiếm − Chi):</b> <code>{int(cum['net_remaining_vs_tet']):,}đ</code>")
         if plan and plan.tet_date:
             days_left = max(0, (plan.tet_date - today).days)
             lines.append(f"\n⏳ <i>Còn {days_left} ngày đến hạn kế hoạch ({plan.tet_date.strftime('%d/%m/%Y')}).</i>")
@@ -1634,16 +1644,21 @@ def _dispatch_quick_view_command(
         )
         net_total = inc_total - exp_total
 
+        from app.routers.focus.finance_jars import compute_cumulative_finance_summary
+
+        cum = compute_cumulative_finance_summary(db, user_id, ref_date=today)
         lines = [
-            f"💸 <b>SỐ TIỀN HIỆN CÓ & THU - CHI HÔM NAY ({today.strftime('%d/%m/%Y')}):</b>\n",
+            f"💸 <b>THU - CHI CỘNG DỒN & ĐỐI CHIẾU HŨ TẾT ({today.strftime('%d/%m/%Y')}):</b>\n",
         ]
-        if living_jar:
-            lines.append(f"• 💰 <b>SỐ TIỀN HIỆN CÓ (Ví thực tế):</b> <code>{int(living_jar.current_balance or 0):,}đ</code>")
         lines.extend([
-            f"• 🟢 <b>Kiếm được hôm nay:</b> <code>+{int(inc_total):,}đ</code>",
-            f"• 🔴 <b>Đã tiêu hôm nay:</b> <code>-{int(exp_total):,}đ</code>",
-            f"• ⚖️ <b>Chênh lệch ròng:</b> <code>{'+' if net_total >= 0 else ''}{int(net_total):,}đ</code>",
+            f"• 💰 <b>{cum['tet_jar_name']} đã kiếm:</b> <code>{int(cum['tet_jar_earned_total']):,}đ</code>",
+            f"• 🧾 <b>Tổng đã chi Tháng {today.month}:</b> <code>{int(cum['month_expense_total']):,}đ</code> (Hôm nay: <code>+{int(exp_total):,}đ</code>)",
+            f"• 📚 <b>Tổng đã chi Toàn bộ:</b> <code>{int(cum['all_time_expense_total']):,}đ</code>",
+            f"• 📊 <b>Còn lại (Kiếm − Chi):</b> <code>{int(cum['net_remaining_vs_tet']):,}đ</code>",
+            f"• 🟢 <b>Kiếm thêm hôm nay:</b> <code>+{int(inc_total):,}đ</code>",
         ])
+        if living_jar:
+            lines.append(f"• 👛 <b>Ví tiêu vặt hiện có:</b> <code>{int(living_jar.current_balance or 0):,}đ</code>")
 
         if txs:
             lines.append("\n🧾 <b>Chi tiết giao dịch hôm nay:</b>")

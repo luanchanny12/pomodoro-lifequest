@@ -235,6 +235,32 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
   const fixedBills: MonthlyFixedBill[] = cashflow?.fixed_bills ?? []
   const freeSpendable = cashflow?.free_spendable_balance ?? Math.max(0, livingBalance)
   const fixedReservedTotal = cashflow?.fixed_bills_reserved_total ?? 0
+  const tetJar = useMemo(
+    () => jars.find((j) => j.jar_type === 'TET') || savingsJars[0],
+    [jars, savingsJars]
+  )
+  const tetJarName = cashflow?.tet_jar_name ?? tetJar?.name ?? 'Hũ Tiêu Tết'
+  const tetJarEarnedTotal =
+    cashflow?.tet_jar_earned_total ??
+    (tetJar ? (tetJar.effective_achieved_amount ?? Math.max(0, tetJar.current_balance || 0)) : 0)
+  const tetJarTargetAmount = cashflow?.tet_jar_target_amount ?? tetJar?.target_amount ?? 0
+  const monthExpenseTotal =
+    cashflow?.month_expense_total ??
+    (externalTxs || [])
+      .filter(
+        (t) =>
+          t.amount < 0 &&
+          t.transaction_type === 'EXPENSE' &&
+          (t.transaction_time || t.created_at || '').slice(0, 7) === selectedDate.slice(0, 7)
+      )
+      .reduce((s, t) => s + Math.abs(t.amount), 0)
+  const allTimeExpenseTotal =
+    cashflow?.all_time_expense_total ??
+    (externalTxs || [])
+      .filter((t) => t.amount < 0 && t.transaction_type === 'EXPENSE')
+      .reduce((s, t) => s + Math.abs(t.amount), 0)
+  const netRemainingVsTet =
+    cashflow?.net_remaining_vs_tet ?? Math.round(tetJarEarnedTotal - allTimeExpenseTotal)
   const expenseShortfall =
     entryMode === 'expense' && Number.isFinite(parsedEntryAmount) && parsedEntryAmount > Math.max(0, livingBalance)
       ? Math.round(parsedEntryAmount - Math.max(0, livingBalance))
@@ -339,8 +365,11 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
           category: expenseCategory,
           description: desc,
           allow_negative: true,
+          cumulative_only: true,
         })
-        toast.success(res.advice || `Đã trừ -${parsedEntryAmount.toLocaleString('vi-VN')}đ khỏi Ví!`)
+        toast.success(
+          res.advice || `🧾 Đã cộng +${parsedEntryAmount.toLocaleString('vi-VN')}đ (${desc}) vào Sổ Chi Tiêu!`
+        )
       } else if (entryMode === 'income') {
         const defaultDesc =
           incomeSourceType === 'ship' ? 'Tiền chạy ship hôm nay' : 'Thu nhập trong ngày'
@@ -544,6 +573,70 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
 
   const content = (
     <div className="space-y-4 text-slate-900 dark:text-slate-100">
+      {/* ── KHỐI 0: ĐỐI CHIẾU 2 ĐỒNG HỒ CỘNG DỒN (KHÔNG BAO GIỜ ÂM) GẮN CẠNH HŨ TẾT ── */}
+      <div className="rounded-2xl border border-amber-200/80 dark:border-amber-800/60 bg-gradient-to-br from-amber-50/80 via-white to-rose-50/50 dark:from-slate-900 dark:via-slate-900 dark:to-amber-950/20 p-4 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-extrabold uppercase tracking-wider text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+            📊 Đối Chiếu Kiếm Được vs Đã Chi Tiêu (Cộng Dồn — Không Âm)
+          </span>
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            Mỗi khoản chi được cộng tăng lên kèm chi tiết, không làm âm ví
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {/* Đồng hồ 1: Đã kiếm được (Hũ Tết) */}
+          <div className="p-3 rounded-xl bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-200/80 dark:border-emerald-800/60">
+            <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-between">
+              <span>💰 Đã kiếm ({tetJarName})</span>
+              <TrendingUp className="w-3.5 h-3.5" />
+            </div>
+            <div className="text-lg sm:text-xl font-black font-mono text-emerald-700 dark:text-emerald-300 mt-1">
+              {tetJarEarnedTotal.toLocaleString('vi-VN')}đ
+            </div>
+            {tetJarTargetAmount > 0 && (
+              <div className="text-[10px] text-emerald-700/80 dark:text-emerald-400/80 mt-0.5">
+                Mục tiêu: {tetJarTargetAmount.toLocaleString('vi-VN')}đ
+              </div>
+            )}
+          </div>
+
+          {/* Đồng hồ 2: Tổng đã chi tiêu (Tháng này + Toàn bộ) */}
+          <div className="p-3 rounded-xl bg-rose-50/90 dark:bg-rose-950/35 border border-rose-200/80 dark:border-rose-800/60">
+            <div className="text-[11px] font-bold text-rose-700 dark:text-rose-300 flex items-center justify-between">
+              <span>🧾 Tổng đã chi (Tháng {selectedDate.slice(5, 7)})</span>
+              <TrendingDown className="w-3.5 h-3.5" />
+            </div>
+            <div className="text-lg sm:text-xl font-black font-mono text-rose-600 dark:text-rose-400 mt-1">
+              {monthExpenseTotal.toLocaleString('vi-VN')}đ
+            </div>
+            <div className="text-[10px] text-rose-700/80 dark:text-rose-300/80 mt-0.5 font-semibold">
+              Toàn bộ đã tiêu: <span className="font-mono">{allTimeExpenseTotal.toLocaleString('vi-VN')}đ</span>
+            </div>
+          </div>
+
+          {/* Đối chiếu: Còn lại (Kiếm - Chi) */}
+          <div className="p-3 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/35 border border-indigo-200/80 dark:border-indigo-800/60">
+            <div className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 flex items-center justify-between">
+              <span>⚖️ Còn lại (Kiếm − Chi)</span>
+              <PiggyBank className="w-3.5 h-3.5" />
+            </div>
+            <div
+              className={`text-lg sm:text-xl font-black font-mono mt-1 ${
+                netRemainingVsTet >= 0
+                  ? 'text-indigo-700 dark:text-indigo-300'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {netRemainingVsTet.toLocaleString('vi-VN')}đ
+            </div>
+            <div className="text-[10px] text-indigo-700/80 dark:text-indigo-300/80 mt-0.5">
+              = {tetJarName} − Tổng đã chi toàn bộ
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* ── KHỐI 1: THẺ VÍ HIỆN CÓ & PHƯƠNG TRÌNH DÒNG TIỀN MINH BẠCH ── */}
       <div className="rounded-2xl border border-emerald-200/80 dark:border-emerald-800/60 bg-gradient-to-br from-emerald-50/80 via-white to-sky-50/50 dark:from-slate-900 dark:via-slate-900 dark:to-emerald-950/30 p-4 shadow-sm space-y-3.5">
         {/* Top Row: Số tiền hiện có + Nút Khớp tiền thực tế + Chọn kỳ */}

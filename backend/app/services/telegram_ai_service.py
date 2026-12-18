@@ -512,6 +512,21 @@ def build_user_live_context(
     else:
         sections.append("\n[TÀI CHÍNH & CÁC HŨ CỦA TÀI KHOẢN]:\n- Tài khoản chưa khởi tạo hũ tài chính nào.")
 
+    # 3a. Đối chiếu 2 đồng hồ cộng dồn (Không bao giờ âm): Đã kiếm (Hũ Tết) vs Đã chi (Tháng này & Toàn bộ)
+    try:
+        from app.routers.focus.finance_jars import compute_cumulative_finance_summary
+
+        cum_fin = compute_cumulative_finance_summary(db, uid, ref_date=today)
+        sections.append(
+            "\n[ĐỐI CHIẾU KIẾM ĐƯỢC VS ĐÃ CHI TIÊU (CỘNG DỒN KHÔNG BAO GIỜ ÂM)]:\n"
+            f"- 💰 {cum_fin['tet_jar_name']} đã kiếm được: {int(cum_fin['tet_jar_earned_total']):,}đ / mục tiêu {int(cum_fin['tet_jar_target_amount']):,}đ\n"
+            f"- 🧾 Tổng đã chi Tháng này: {int(cum_fin['month_expense_total']):,}đ\n"
+            f"- 🧾 Tổng đã chi Toàn bộ: {int(cum_fin['all_time_expense_total']):,}đ\n"
+            f"- 📊 Còn giữ lại (Kiếm − Chi so với {cum_fin['tet_jar_name']}): {int(cum_fin['net_remaining_vs_tet']):,}đ"
+        )
+    except Exception:
+        pass
+
     # 3b. Các khoản Phí cố định bắt buộc hằng tháng (VD: 135k Gói AI hạn 1/1, 120k 4G hạn 15...)
     fixed_bills = (
         db.query(MonthlyFixedBill)
@@ -1666,10 +1681,13 @@ def execute_single_ai_action(
         db.commit()
         db.refresh(tx)
         invalidate_user_cache(user)
+        from app.routers.focus.finance_jars import compute_cumulative_finance_summary
+
+        cum_fin = compute_cumulative_finance_summary(db, uid, ref_date=vn_today())
         bal_note = (
-            f"lệch âm -{int(abs(raw_after)):,}đ so với Ví trên sổ -> tạm neo Ví 0đ chờ đối chiếu"
-            if raw_after < 0
-            else f"còn {int(target_jar.current_balance):,}đ"
+            f"Tổng đã chi T{vn_today().month}: {int(cum_fin['month_expense_total']):,}đ | "
+            f"Toàn bộ: {int(cum_fin['all_time_expense_total']):,}đ "
+            f"({cum_fin['tet_jar_name']}: {int(cum_fin['tet_jar_earned_total']):,}đ → còn {int(cum_fin['net_remaining_vs_tet']):,}đ)"
         )
         return {
             "status": "EXECUTED",
@@ -1680,7 +1698,7 @@ def execute_single_ai_action(
             "prev_balance": prev_bal,
             "jar_id": target_jar.id,
             "amount": amt,
-            "summary": f"Đã ghi chi -{int(amt):,}đ ({desc}) từ {target_jar.name} ({bal_note})",
+            "summary": f"Đã cộng +{int(amt):,}đ ({desc}) vào Sổ Chi Tiêu ({bal_note})",
         }
 
     if act_type == "LOG_INCOME":

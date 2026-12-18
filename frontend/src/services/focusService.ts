@@ -418,6 +418,14 @@ export interface DailyCashflowResponse {
   fixed_bills_unpaid_this_month_total?: number
   fixed_bills_upcoming_needed_total?: number
   free_spendable_balance?: number
+  tet_jar_name?: string
+  tet_jar_earned_total?: number
+  tet_jar_target_amount?: number
+  total_earned_all_time?: number
+  month_income_total?: number
+  month_expense_total?: number
+  all_time_expense_total?: number
+  net_remaining_vs_tet?: number
   category_breakdown?: CashflowCategoryStat[]
   transactions: JarTransaction[]
 }
@@ -1239,7 +1247,8 @@ export const focusService = {
     description?: string
     jar_id?: number
     allow_negative?: boolean
-  }): Promise<{ status: string; transaction: any; jar: FinancialJar; advice: string }> => {
+    cumulative_only?: boolean
+  }): Promise<{ status: string; transaction: any; jar: FinancialJar; advice: string; cumulative_summary?: any }> => {
     try {
       const res = await api.post('/finance/expense', data)
       return res.data

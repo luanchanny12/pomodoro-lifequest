@@ -64,6 +64,11 @@ export const FinancialJarsCard: React.FC<Props> = ({
   const [plan, setPlan] = useState<TetEarningPlan | null>(null)
   const [advice, setAdvice] = useState<DualCoachAdvice | null>(null)
   const [transactions, setTransactions] = useState<JarTransaction[]>([])
+  const [cashflowSummary, setCashflowSummary] = useState<{
+    monthExpense: number
+    allTimeExpense: number
+    netRemainingVsTet: number | null
+  } | null>(null)
   const [schoolSchedules, setSchoolSchedules] = useState<SchoolScheduleItem[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
@@ -120,18 +125,22 @@ export const FinancialJarsCard: React.FC<Props> = ({
 
   const loadData = async () => {
     try {
-      const [jarsRes, planRes, adviceRes, txsRes, schedRes] = await Promise.allSettled([
+      const [jarsRes, planRes, adviceRes, txsRes, schedRes, cfRes] = await Promise.allSettled([
         focusService.getFinancialJars(),
         focusService.getTetEarningPlan(),
         focusService.getDualCoachAdvice(),
         focusService.getJarTransactions(),
         focusService.getSchoolSchedules(),
+        typeof focusService.getDailyCashflow === 'function'
+          ? focusService.getDailyCashflow(getLocalTodayYmd(), 'month')
+          : Promise.resolve(null),
       ])
       const jarsData = jarsRes.status === 'fulfilled' ? jarsRes.value : []
       const planData = planRes.status === 'fulfilled' ? planRes.value : null
       const adviceData = adviceRes.status === 'fulfilled' ? adviceRes.value : null
       const txsData = txsRes.status === 'fulfilled' ? txsRes.value : []
       const schedData = schedRes.status === 'fulfilled' ? schedRes.value : []
+      const cfData = cfRes.status === 'fulfilled' ? cfRes.value : null
 
       const safeJars = Array.isArray(jarsData) && jarsData.length > 0 ? jarsData : DEFAULT_FINANCIAL_JARS
       const safeTxs = Array.isArray(txsData) ? txsData : []
@@ -142,6 +151,13 @@ export const FinancialJarsCard: React.FC<Props> = ({
       if (adviceData) setAdvice(adviceData)
       setTransactions(safeTxs.slice(0, 50))
       setSchoolSchedules(safeSched)
+      if (cfData && typeof cfData.all_time_expense_total === 'number') {
+        setCashflowSummary({
+          monthExpense: cfData.month_expense_total ?? 0,
+          allTimeExpense: cfData.all_time_expense_total ?? 0,
+          netRemainingVsTet: cfData.net_remaining_vs_tet ?? null,
+        })
+      }
 
       if (safeJars.length > 0) {
         const defaultJar = safeJars.find((j) => j.jar_type === 'LIVING') || safeJars[0]
@@ -845,6 +861,47 @@ export const FinancialJarsCard: React.FC<Props> = ({
                         style={{ width: `${jar.progress_percent}%`, backgroundColor: jar.color }}
                       />
                     </div>
+                    {jar.jar_type === 'TET' && (() => {
+                      const currentYm = getLocalTodayYmd().slice(0, 7)
+                      const fallbackAllExp = transactions
+                        .filter((t) => t.amount < 0 && t.transaction_type === 'EXPENSE')
+                        .reduce((s, t) => s + Math.abs(t.amount), 0)
+                      const fallbackMonthExp = transactions
+                        .filter(
+                          (t) =>
+                            t.amount < 0 &&
+                            t.transaction_type === 'EXPENSE' &&
+                            (t.transaction_time || t.created_at || '').slice(0, 7) === currentYm
+                        )
+                        .reduce((s, t) => s + Math.abs(t.amount), 0)
+                      const monthExp = cashflowSummary?.monthExpense ?? fallbackMonthExp
+                      const allExp = cashflowSummary?.allTimeExpense ?? fallbackAllExp
+                      const netLeft = cashflowSummary?.netRemainingVsTet ?? Math.round(achieved - allExp)
+                      return (
+                        <div className="mt-2.5 p-2.5 rounded-lg bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200/70 dark:border-rose-900/50 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                            <span className="font-bold text-rose-700 dark:text-rose-300">
+                              🧾 Đã chi T{currentYm.slice(5, 7)}: <span className="font-mono">{monthExp.toLocaleString('vi-VN')}đ</span>
+                            </span>
+                            <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                              Toàn bộ: <span className="font-mono">{allExp.toLocaleString('vi-VN')}đ</span>
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                            <span className="font-bold text-indigo-700 dark:text-indigo-300">
+                              ⚖️ Còn lại (Kiếm − Chi): <span className="font-mono">{netLeft.toLocaleString('vi-VN')}đ</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setActiveFinanceTab('daily')}
+                              className="text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                            >
+                              Xem chi tiết đã tiêu →
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })()}
                   </div>
 
                   <JarSubGoalsSection

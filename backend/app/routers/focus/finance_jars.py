@@ -922,6 +922,95 @@ def get_transactions(
     return _format_tx_list(db, txs)
 
 
+def compute_cumulative_finance_summary(
+    db: Session,
+    user_id: Optional[int],
+    ref_date: Optional[datetime.date] = None,
+) -> Dict[str, Any]:
+    """
+    Tính 2 đồng hồ cộng dồn (không bao giờ âm) gắn cạnh Hũ Tết:
+    - Tổng đã kiếm (Hũ Tết + các hũ) tăng lên khi có thu nhập.
+    - Tổng đã chi (Tháng này & Toàn bộ) cộng dồn tăng lên khi tiêu tiền.
+    - Đối chiếu Còn lại = Hũ Tết đã kiếm - Tổng đã chi toàn bộ.
+    """
+    ref = ref_date or vn_today()
+    month_start = ref.replace(day=1)
+    if month_start.month == 12:
+        next_month_start = datetime.date(month_start.year + 1, 1, 1)
+    else:
+        next_month_start = datetime.date(month_start.year, month_start.month + 1, 1)
+
+    jars = (
+        db.query(FinancialJar)
+        .options(joinedload(FinancialJar.sub_goals))
+        .filter(FinancialJar.user_id == user_id if user_id else FinancialJar.user_id.is_(None))
+        .all()
+    )
+    if not jars:
+        jars = _get_or_create_default_jars(db, user_id)
+
+    tet_jar = (
+        next((j for j in jars if (j.jar_type or "").upper() == "TET"), None)
+        or next((j for j in jars if (j.jar_type or "").upper() != "LIVING"), None)
+        or (jars[0] if jars else None)
+    )
+
+    def _jar_achieved(j: Optional[FinancialJar]) -> float:
+        if not j:
+            return 0.0
+        sub_sum = sum(float(sg.saved_amount or 0) for sg in (getattr(j, "sub_goals", None) or []))
+        return round(max(0.0, float(j.current_balance or 0)) + sub_sum, 0)
+
+    tet_jar_name = tet_jar.name if tet_jar else "Hũ Tiêu Tết"
+    tet_jar_earned = _jar_achieved(tet_jar)
+    tet_jar_target = round(float(tet_jar.target_amount or 0), 0) if tet_jar else 0.0
+    all_jars_earned = round(sum(_jar_achieved(j) for j in jars), 0)
+
+    user_filter = (
+        JarTransaction.user_id == user_id if user_id else JarTransaction.user_id.is_(None)
+    )
+    all_txs = db.query(JarTransaction).filter(user_filter).all()
+
+    month_expense = 0.0
+    all_time_expense = 0.0
+    month_income = 0.0
+    all_time_income_txs = 0.0
+
+    for t in all_txs:
+        amt = float(t.amount or 0)
+        ttype = (t.transaction_type or "").upper()
+        tx_dt = t.transaction_time or t.created_at
+        tx_date = tx_dt.date() if isinstance(tx_dt, datetime.datetime) else tx_dt
+        in_month = bool(tx_date and month_start <= tx_date < next_month_start)
+
+        if amt < 0 and ttype == "EXPENSE":
+            abs_amt = abs(amt)
+            all_time_expense += abs_amt
+            if in_month:
+                month_expense += abs_amt
+        elif amt > 0 and ttype in ("INCOME", "INCOME_GIG", "INITIAL"):
+            all_time_income_txs += amt
+            if in_month:
+                month_income += amt
+
+    month_expense = round(month_expense, 0)
+    all_time_expense = round(all_time_expense, 0)
+    month_income = round(month_income, 0)
+    total_earned_all_time = round(max(all_jars_earned, all_time_income_txs), 0)
+    net_remaining_vs_tet = round(tet_jar_earned - all_time_expense, 0)
+
+    return {
+        "tet_jar_name": tet_jar_name,
+        "tet_jar_earned_total": tet_jar_earned,
+        "tet_jar_target_amount": tet_jar_target,
+        "total_earned_all_time": total_earned_all_time,
+        "month_income_total": month_income,
+        "month_expense_total": month_expense,
+        "all_time_expense_total": all_time_expense,
+        "net_remaining_vs_tet": net_remaining_vs_tet,
+    }
+
+
 @router.get("/daily-cashflow", response_model=DailyCashflowResponse)
 def get_daily_cashflow(
     target_date: Optional[datetime.date] = None,
@@ -1087,6 +1176,7 @@ def get_daily_cashflow(
     )
     # Tiền rảnh thực sự được phép tiêu = Ví hiện có trừ đi các khoản phí cố định tháng này chưa cất đủ
     free_spendable = max(0.0, round(living_now - fixed_unpaid_this_month_sum, 0))
+    cum_summary = compute_cumulative_finance_summary(db, user_id, ref_date=ref_date)
 
     return DailyCashflowResponse(
         date=ref_date.isoformat(),
@@ -1108,6 +1198,14 @@ def get_daily_cashflow(
         fixed_bills_unpaid_this_month_total=fixed_unpaid_this_month_sum,
         fixed_bills_upcoming_needed_total=fixed_upcoming_needed_sum,
         free_spendable_balance=free_spendable,
+        tet_jar_name=cum_summary["tet_jar_name"],
+        tet_jar_earned_total=cum_summary["tet_jar_earned_total"],
+        tet_jar_target_amount=cum_summary["tet_jar_target_amount"],
+        total_earned_all_time=cum_summary["total_earned_all_time"],
+        month_income_total=cum_summary["month_income_total"],
+        month_expense_total=cum_summary["month_expense_total"],
+        all_time_expense_total=cum_summary["all_time_expense_total"],
+        net_remaining_vs_tet=cum_summary["net_remaining_vs_tet"],
         category_breakdown=breakdown,
         transactions=_format_tx_list(db, txs, balance_after_map=balance_after_map),
     )
@@ -1703,7 +1801,8 @@ def log_fast_expense(
         raise HTTPException(status_code=400, detail="Chưa có hũ tài chính nào để trừ chi tiêu. Vui lòng tạo hũ trước!")
 
     current_bal = round(float(target_jar.current_balance or 0), 0)
-    if not payload.allow_negative:
+    is_cumulative_only = bool(getattr(payload, "cumulative_only", False))
+    if not is_cumulative_only and not payload.allow_negative:
         if current_bal <= 0:
             raise HTTPException(
                 status_code=400,
@@ -1715,7 +1814,11 @@ def log_fast_expense(
                 detail=f"Số dư trong hũ '{target_jar.name}' chỉ còn {current_bal:,.0f}đ, không đủ để chi khoản {expense_amount:,.0f}đ! Bạn chỉ có thể chi tối đa {current_bal:,.0f}đ."
             )
 
-    target_jar.current_balance = round(current_bal - expense_amount, 0)
+    if is_cumulative_only:
+        # Chế độ cộng dồn chi tiêu không bao giờ âm: giữ số dư >= 0đ và cộng dồn vào Tổng đã chi
+        target_jar.current_balance = max(0.0, round(current_bal - expense_amount, 0))
+    else:
+        target_jar.current_balance = round(current_bal - expense_amount, 0)
     target_jar.updated_at = vn_now()
 
     tx_time = payload.transaction_time or vn_now()
@@ -1735,12 +1838,22 @@ def log_fast_expense(
     db.refresh(tx)
     db.refresh(target_jar)
 
+    cum_summary = compute_cumulative_finance_summary(db, user_id, ref_date=vn_today())
+
     # Đưa ra lời khuyên ngắn gọn
-    advice = (
-        f"Đã ghi nhận chi {expense_amount:,.0f}đ cho '{tx.description}'. "
-        f"Số dư còn lại trong {target_jar.name}: {target_jar.current_balance:,.0f}đ. "
-        f"Hãy giữ chi tiêu trong định mức để bảo toàn tiền cho mục tiêu nhé!"
-    )
+    if is_cumulative_only:
+        advice = (
+            f"🧾 Đã cộng +{expense_amount:,.0f}đ ({tx.description}) vào Sổ Chi Tiêu! "
+            f"Tổng đã chi tháng này: {cum_summary['month_expense_total']:,.0f}đ • "
+            f"Toàn bộ: {cum_summary['all_time_expense_total']:,.0f}đ "
+            f"(so với {cum_summary['tet_jar_name']}: {cum_summary['tet_jar_earned_total']:,.0f}đ)."
+        )
+    else:
+        advice = (
+            f"Đã ghi nhận chi {expense_amount:,.0f}đ cho '{tx.description}'. "
+            f"Số dư còn lại trong {target_jar.name}: {target_jar.current_balance:,.0f}đ. "
+            f"Hãy giữ chi tiêu trong định mức để bảo toàn tiền cho mục tiêu nhé!"
+        )
 
     return {
         "status": "success",
@@ -1753,6 +1866,7 @@ def log_fast_expense(
         },
         "jar": _format_jar_response(target_jar),
         "advice": advice,
+        "cumulative_summary": cum_summary,
     }
 
 
