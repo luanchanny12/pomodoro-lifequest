@@ -45,7 +45,7 @@ MAIN_REPLY_KEYBOARD: Dict[str, Any] = {
         [{"text": "📅 Lịch hôm nay"}, {"text": "💸 Thu chi hôm nay"}],
         [{"text": "📌 Phí cố định"}, {"text": "🏺 Hũ tài chính"}],
         [{"text": "⏱️ Bấm giờ Pomo"}, {"text": "🛵 Ca chạy mục tiêu"}],
-        [{"text": "🧠 Phân tích sâu"}, {"text": "✅ Việc cần làm"}, {"text": "🌙 Chốt ngày"}],
+        [{"text": "🧠 Phân tích sâu"}, {"text": "🔮 Dự báo"}, {"text": "🌙 Chốt ngày"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -61,7 +61,8 @@ BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
     {"command": "phicodinh", "description": "📌 Giữ tiền & quản lý Phí cố định hằng tháng (AI, 4G...)"},
     {"command": "hu", "description": "🏺 Xem các Hũ tiết kiệm & Mục tiêu con"},
     {"command": "cachay", "description": "🛵 Xem lịch các ca chạy / ca làm mục tiêu"},
-    {"command": "phantich", "description": "🧠 Phân tích sâu 360° tài chính, Hũ Tết & nhịp học"},
+    {"command": "phantich", "description": "🧠 Phân tích sâu đa chiều 360° tài chính, Hũ Tết & nhịp học"},
+    {"command": "dubao", "description": "🔮 Dự báo 3 kịch bản Hũ Tết, ETA mục tiêu & ngày quá tải 5 ngày tới"},
     {"command": "chotngay", "description": "🌙 Tổng kết chốt ngày & dời việc chưa xong sang mai"},
     {"command": "nho", "description": "🧠 Xem & quản lý các thói quen AI đang ghi nhớ về bạn"},
     {"command": "apikey", "description": "🔑 Xem & thêm API Key Gemini xoay vòng không giới hạn"},
@@ -1241,6 +1242,25 @@ def process_telegram_update_payload(
 
         if text_lower in ["/phicodinh", "phí cố định", "phi co dinh", "📌 phí cố định"]:
             _dispatch_quick_view_command(db, token, chat_id, user_id, "phicodinh")
+            return {"ok": True}
+
+        if text_lower in ["/dubao", "dự báo", "du bao", "🔮 dự báo"]:
+            from app.services.telegram_ai_service import handle_natural_telegram_conversation
+
+            send_telegram_chat_action(token, chat_id, "typing")
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            forecast_prompt = (
+                "Hãy chạy DỰ BÁO ĐA CHIỀU & 3 KỊCH BẢN (Deep Coaching Mode) dựa trên 100% số liệu thật từ Engine: "
+                "1) Dự báo 3 Kịch bản A / B / C về đích Hũ Tết (số tiền dự kiến, số ca/tuần, điểm rò rỉ chi tiêu theo thứ & áp lực phí cố định 15 ngày tới); "
+                "2) Dự báo ETA hoàn thành từng Mục tiêu học tập & ngày dễ quá tải (Burnout Score) nhất trong 5 ngày tới; "
+                "3) Phân tích tương quan chéo (chạy ship ảnh hưởng giờ học thế nào) và gợi ý phân bổ buổi trống 5 ngày tới + 1 câu hỏi ngược."
+            )
+            ai_res = handle_natural_telegram_conversation(db=db, user=user_obj, chat_id=chat_id, user_text=forecast_prompt)
+            chunks = (ai_res or {}).get("html_chunks") or []
+            markup = (ai_res or {}).get("reply_markup")
+            for idx_c, chunk in enumerate(chunks):
+                kb_c = markup if idx_c == len(chunks) - 1 else None
+                send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=kb_c)
             return {"ok": True}
 
         if text_lower in ["/phantich", "phân tích sâu", "phan tich sau", "🧠 phân tích sâu"]:

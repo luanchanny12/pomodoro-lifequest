@@ -133,6 +133,7 @@ def generate_content_with_rotation(
     extra_keys_raw: Optional[str] = None,
     timeout: int = 28,
     post_fn: Any = None,
+    prefer_deep_model: bool = False,
 ) -> Optional[Tuple[Dict[str, Any], str, str]]:
     """
     Gửi request generateContent xoay vòng Round-Robin qua toàn bộ lưới (Key × Model):
@@ -179,6 +180,10 @@ def generate_content_with_rotation(
                 ordered_candidates.append((idx, k, m))
             else:
                 cooldown_fallbacks.append((cd_until, idx, k, m))
+
+    if prefer_deep_model and ordered_candidates and models:
+        primary_deep = models[0]
+        ordered_candidates.sort(key=lambda item: (0 if item[2] == primary_deep else 1))
 
     if not ordered_candidates and cooldown_fallbacks:
         cooldown_fallbacks.sort(key=lambda x: x[0])

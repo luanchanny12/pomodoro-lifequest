@@ -134,6 +134,7 @@ def format_ai_text_for_telegram_html(raw_text: str) -> str:
 
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
     escaped = re.sub(r"(?m)^\s*\*\s+", "• ", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<i>\1</i>", escaped)
 
     for idx, val in enumerate(inline_codes):
         escaped = escaped.replace(f"@@TG_CODE_{idx}@@", val)
@@ -723,6 +724,20 @@ def build_user_live_context(
     except Exception:
         pass
 
+    # 8. Engine Phân Tích Định Lượng & Dự Báo Đa Chiều (3 Kịch bản Hũ Tết • Day-of-Week Leak • Goal ETA • Burnout 5 ngày • Tương quan chéo)
+    try:
+        from app.services.deep_analytics_engine import (
+            compute_multidimensional_forecast,
+            format_multidimensional_context,
+        )
+
+        deep_rep = compute_multidimensional_forecast(db, uid, ref_date=today)
+        deep_txt = format_multidimensional_context(deep_rep)
+        if deep_txt:
+            sections.append(deep_txt)
+    except Exception:
+        pass
+
     return "\n".join(sections)
 
 
@@ -816,9 +831,9 @@ def call_gemini_telegram_agent(
         f"- Luôn suy nghĩ kỹ trong trường ẩn `thinking` TRƯỚC khi viết `reply` để đối chiếu số liệu 30 ngày, đường băng Tết, nhịp học 14 ngày và các buổi trống lịch.\n"
         f"- PHÂN TÁCH RÕ 2 CHẾ ĐỘ TRẢ LỜI:\n"
         f"  • **QUICK MODE** (khi {friendly_name} chỉ chào nhanh, ghi sổ nhanh 1 lệnh cụ thể, bấm giờ Pomodoro, hoặc hỏi 1 con số đơn lẻ): Trả lời gọn 2–4 dòng, rõ ràng, tự nhiên, kèm 1 nhận xét tinh tế có số liệu thật (không xổ dài dòng nếu họ chưa hỏi).\n"
-        f"  • **DEEP COACHING MODE** (khi {friendly_name} tâm sự, than vãn, xin lời khuyên, hỏi chiến lược kiếm tiền về Tết, hỏi cách sắp xếp lịch học, hỏi 'dạo này tui sao ấy / tiêu gì nhiều thế / làm sao kịp Tết', hoặc khi nhận yêu cầu PHÂN TÍCH SÂU 360°): **CẤM TRẢ LỜI QUA LOA 2–3 CÂU!** Phải viết có chiều sâu, chia đoạn thoáng dễ đọc trên điện thoại theo đúng **3 nhịp tự nhiên**:\n"
+        f"  • **DEEP COACHING MODE** (khi {friendly_name} tâm sự, than vãn, xin lời khuyên, hỏi chiến lược kiếm tiền về Tết, hỏi cách sắp xếp lịch học, hỏi 'dạo này tui sao ấy / tiêu gì nhiều thế / làm sao kịp Tết / dự báo / kịch bản', hoặc khi nhận yêu cầu PHÂN TÍCH SÂU 360° / DỰ BÁO ĐA CHIỀU): **CẤM TRẢ LỜI QUA LOA 2–3 CÂU!** Phải viết có chiều sâu, chia đoạn thoáng dễ đọc trên điện thoại theo đúng **3 nhịp tự nhiên**:\n"
         f"     1) **Chạm đúng tâm lý / gốc rễ vấn đề** (thấu hiểu cảm xúc thật, không nói câu sáo rỗng).\n"
-        f"     2) **Soi thẳng bằng số liệu thật trong hồ sơ** (chỉ mặt đặt tên top khoản chi 30 ngày, số ngày & số ca chạy/tuần còn thiếu ở Đường băng Tết, nhịp học 7 ngày tăng/giảm, hoặc việc Ô 1 đang tồn).\n"
+        f"     2) **Phân tích đa chiều & Dự báo định lượng từ `[ENGINE PHÂN TÍCH ĐA CHIỀU & DỰ BÁO ĐỊNH LƯỢNG]`**: chỉ mặt điểm rò rỉ theo thứ, tốc độ Burn Rate, trình bày rõ **3 Kịch bản A/B/C về đích Hũ Tết**, dự báo **ETA mục tiêu học**, cảnh báo **ngày dễ quá tải nhất 5 ngày tới**, và chỉ ra **tương quan chéo** (chạy ship ảnh hưởng giờ học thế nào).\n"
         f"     3) **Đề xuất 2 phương án hành động cụ thể để {friendly_name} chọn** (bám đúng buổi trống lịch thực tế; nếu tạo được lịch/ca chạy thì đính kèm `actions` `SUGGEST`) + **đặt 1 câu hỏi ngược sắc bén** kéo cuộc trò chuyện đi sâu hơn!\n"
         f"- Trường `follow_up_prompts`: Đề xuất 1–2 nút đào sâu siêu ngắn (<= 32 ký tự, VD: 'Soi top khoản chi tháng này', 'Lập lịch chạy bù tuần này', 'Chia nhỏ việc học hôm nay') khi cuộc trò chuyện có thể đào sâu tiếp; để `[]` nếu chỉ là câu chào 'hi/hello'.\n"
         f"- Khi {friendly_name} chào ('hello', 'ê', 'alo') hoặc tám chuyện vu vơ: chào lại thật tự nhiên, hỏi thăm nhẹ nhàng đúng thời điểm trong ngày (VD khuya rồi thì hỏi sao chưa ngủ hay đang cày gì đó), KHÔNG tự dưng xổ ra cả đống số liệu nếu {friendly_name} chưa hỏi.\n"
@@ -883,11 +898,26 @@ def call_gemini_telegram_agent(
         },
     }
 
+    low_msg_check = (user_message or "").lower()
+    is_deep_query = (
+        len(low_msg_check) >= 60
+        or any(
+            kw in low_msg_check
+            for kw in (
+                "phân tích", "phan tich", "dự báo", "du bao", "kịch bản", "kich ban",
+                "chiến lược", "chien luoc", "tư vấn", "tu van", "kịp tết", "kip tet",
+                "quá tải", "qua tai", "oải", "mệt", "áp lực", "làm sao", "lam sao",
+                "tương quan", "tối ưu", "toi uu", "360",
+            )
+        )
+    )
+
     rot_result = generate_content_with_rotation(
         payload=payload,
         extra_keys_raw=extra_keys,
         timeout=32,
         post_fn=requests.post,
+        prefer_deep_model=is_deep_query,
     )
     if not rot_result:
         return None
