@@ -123,13 +123,21 @@ async def lifespan(app: FastAPI):
         finally:
             worker_db.close()
 
-    def _run_due_telegram_pomodoros_step():
+    def _run_due_telegram_pomodoros_step() -> bool:
         from app.database import SessionLocal
+        from app.models import TelegramPomodoroTimer
         from app.services.telegram_ai_service import check_and_complete_due_telegram_pomodoros
 
         pomo_db = SessionLocal()
         try:
             check_and_complete_due_telegram_pomodoros(pomo_db)
+            has_running = (
+                pomo_db.query(TelegramPomodoroTimer.id)
+                .filter(TelegramPomodoroTimer.status == "running")
+                .first()
+                is not None
+            )
+            return has_running
         finally:
             pomo_db.close()
 
@@ -149,12 +157,17 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
         tick = 0
+        pomo_tick = 0
+        has_running_pomo = True
         while True:
             try:
                 await asyncio.sleep(5)
                 tick += 5
-                if not os.getenv("TESTING"):
-                    await asyncio.to_thread(_run_due_telegram_pomodoros_step)
+                pomo_tick += 5
+                # Quét mỗi 5s khi đang có phiên Pomodoro chạy; khi rảnh giãn ra 30s để tiết kiệm >80% query Supabase
+                if not os.getenv("TESTING") and (has_running_pomo or pomo_tick >= 30):
+                    pomo_tick = 0
+                    has_running_pomo = await asyncio.to_thread(_run_due_telegram_pomodoros_step)
                 # Polling nhẹ mỗi 5s khi chạy máy Local (tự tắt hoàn toàn nếu đã có Cloud Webhook)
                 if not os.getenv("RENDER") and not os.getenv("TESTING"):
                     await asyncio.to_thread(_run_local_telegram_poll_step)
@@ -325,6 +338,14 @@ def _check_gemini_key_valid() -> tuple:
     ok = valid_cnt > 0
     _ai_key_check_cache.update({"key": sig, "valid": ok, "slots": slots, "ts": now_t})
     return ok, slots
+
+
+@app.get("/api/ping")
+def ping():
+    """Endpoint siêu nhẹ (0 DB query, < 2ms) dành cho cron-job.org / UptimeRobot giữ Render thức 24/7."""
+    import time
+
+    return {"ok": True, "ts": int(time.time())}
 
 
 @app.get("/api/health")

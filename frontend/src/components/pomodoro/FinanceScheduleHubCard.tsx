@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, startTransition } from 'react'
+import React, { useEffect, useMemo, useState, startTransition, lazy, Suspense } from 'react'
 import {
   CalendarDays,
   ChevronDown,
@@ -22,7 +22,7 @@ import {
   type FinancialJar,
   type TetEarningPlan,
 } from '@/services/focusService'
-import { FinancialJarsCard } from './FinancialJarsCard'
+const FinancialJarsCard = lazy(() => import('./FinancialJarsCard').then((m) => ({ default: m.FinancialJarsCard })))
 import { DeadlineHomeSection } from './DeadlineHomeSection'
 
 interface FinanceScheduleHubCardProps {
@@ -319,7 +319,9 @@ const FinanceScheduleHubCardComponent: React.FC<FinanceScheduleHubCardProps> = (
       {/* ── EXPANDED INLINE VIEW (Only if user toggles "Mở rộng trên trang") ── */}
       {isExpandedOnPage && (
         <div className="space-y-4 animate-in fade-in slide-in-from-top-2 duration-300">
-          <FinancialJarsCard />
+          <Suspense fallback={<div className="p-4 text-center text-xs text-slate-400 animate-pulse">Đang tải hũ tài chính...</div>}>
+            <FinancialJarsCard />
+          </Suspense>
           <DeadlineHomeSection
             id="deadline-home-section"
             isAuthenticated={isAuthenticated}

@@ -1077,6 +1077,7 @@ class NotificationSettingsResponse(BaseModel):
     school_daily_reminder_time: Optional[str] = "06:15"
     telegram_pre_class_enabled: Optional[bool] = True
     pre_class_reminder_minutes: Optional[int] = 60
+    telegram_channel_routes: Optional[str] = None
     app_public_url: Optional[str] = None
     updated_at: datetime.datetime
 

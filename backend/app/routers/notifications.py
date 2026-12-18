@@ -1208,10 +1208,17 @@ def test_telegram_notification(
         raise HTTPException(status_code=500, detail=f"Không thể kết nối Telegram: {str(e)}")
 
 
-def _send_telegram_with_friendly_errors(bot_token: str, chat_id: str, msg: str) -> None:
+def _send_telegram_with_friendly_errors(
+    bot_token: str,
+    chat_id: str,
+    msg: str,
+    message_thread_id: Optional[int] = None,
+) -> None:
     try:
-        test_chat_id, test_thread_id = resolve_telegram_route(setting, "lich")
-        res = send_telegram_msg(bot_token, test_chat_id, msg, message_thread_id=test_thread_id)
+        if message_thread_id is not None:
+            res = send_telegram_msg(bot_token, chat_id, msg, message_thread_id=message_thread_id)
+        else:
+            res = send_telegram_msg(bot_token, chat_id, msg)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail="Lỗi Telegram: " + str(res))
     except HTTPException:
@@ -1337,7 +1344,8 @@ def send_deadline_reminder_now(
         today_vn=today_vn,
     )
 
-    _send_telegram_with_friendly_errors(bot_token, chat_id, msg)
+    target_cid, target_tid = resolve_telegram_route(setting, "lich")
+    _send_telegram_with_friendly_errors(bot_token, target_cid, msg, message_thread_id=target_tid)
     return {
         "message": f"Đã gửi nhắc nhở {len(deadlines)} deadline tới Telegram!",
         "ok": True,
@@ -1371,7 +1379,8 @@ def send_school_schedule_reminder_now(
     app_url = (setting.app_public_url or os.getenv("APP_PUBLIC_URL") or "https://pomodoro-lifequest.vercel.app").rstrip("/")
 
     msg, class_count = _build_school_daily_message(db, user.id, display_name, today_vn, app_url)
-    _send_telegram_with_friendly_errors(bot_token, chat_id, msg)
+    target_cid, target_tid = resolve_telegram_route(setting, "lich")
+    _send_telegram_with_friendly_errors(bot_token, target_cid, msg, message_thread_id=target_tid)
     return {
         "message": f"Đã gửi nhắc nhở {class_count} môn học Phenikaa hôm nay tới Telegram!",
         "ok": True,

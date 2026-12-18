@@ -43,6 +43,14 @@ logger = logging.getLogger(__name__)
 _current_extra_keys_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "current_extra_gemini_keys", default=None
 )
+_user_live_context_cache: Dict[int, Tuple[float, str]] = {}
+_LIVE_CONTEXT_TTL_SECONDS = 15.0
+
+
+def invalidate_telegram_context_cache(user_id: Optional[int]) -> None:
+    """Xóa bộ nhớ đệm ngữ cảnh AI khi user vừa ghi thu/chi/tác vụ mới để lượt chat kế tiếp luôn đọc dữ liệu mới nhất."""
+    if user_id is not None:
+        _user_live_context_cache.pop(int(user_id), None)
 
 DAY_NAMES_VN = {
     2: "Thứ Hai",
@@ -399,6 +407,11 @@ def build_user_live_context(
     if not uid:
         return "\n".join(sections)
 
+    if not os.getenv("TESTING"):
+        cached = _user_live_context_cache.get(int(uid))
+        if cached and (time.time() - cached[0]) < _LIVE_CONTEXT_TTL_SECONDS:
+            return cached[1]
+
     if setting is None:
         setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == uid).first()
 
@@ -738,7 +751,10 @@ def build_user_live_context(
     except Exception:
         pass
 
-    return "\n".join(sections)
+    result_ctx = "\n".join(sections)
+    if uid and not os.getenv("TESTING"):
+        _user_live_context_cache[int(uid)] = (time.time(), result_ctx)
+    return result_ctx
 
 
 TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
@@ -2950,6 +2966,8 @@ def handle_natural_telegram_conversation(
         0,
     )
     if executed_records:
+        if executed_records:
+            invalidate_telegram_context_cache(uid)
         summary_lines = "\n".join(f"⚡ `{it['summary']}`" for it in executed_records)
         full_reply_md = f"{reply_raw}\n\n{summary_lines}"
         if total_shortfall > 0:

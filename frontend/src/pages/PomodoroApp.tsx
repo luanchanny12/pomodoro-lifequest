@@ -106,13 +106,14 @@ const ShareableAchievementModal = lazy(() => import('@/components/pomodoro/Share
 const DeadlineCalendarModal = lazy(() => import('@/components/pomodoro/DeadlineCalendarModal').then(m => ({ default: m.DeadlineCalendarModal })))
 import { DeadlineAlertBanner } from '@/components/pomodoro/DeadlineAlertBanner'
 import { DeadlineHomeSection } from '@/components/pomodoro/DeadlineHomeSection'
-import { FinancialJarsCard } from '@/components/pomodoro/FinancialJarsCard'
-import { DailyCashflowTab } from '@/components/pomodoro/DailyCashflowTab'
-import { MobileTodayFlatView } from '@/components/pomodoro/MobileTodayFlatView'
+const FinancialJarsCard = lazy(() => import('@/components/pomodoro/FinancialJarsCard').then(m => ({ default: m.FinancialJarsCard })))
+const DailyCashflowTab = lazy(() => import('@/components/pomodoro/DailyCashflowTab').then(m => ({ default: m.DailyCashflowTab })))
+const MobileTodayFlatView = lazy(() => import('@/components/pomodoro/MobileTodayFlatView').then(m => ({ default: m.MobileTodayFlatView })))
 import { MobileBottomNav, type MobilePrimarySection } from '@/components/pomodoro/MobileBottomNav'
 import { MobileQuickActionSheet } from '@/components/pomodoro/MobileQuickActionSheet'
 import { FinanceScheduleHubCard } from '@/components/pomodoro/FinanceScheduleHubCard'
-import { FinanceScheduleHubModal, type HubTab } from '@/components/pomodoro/FinanceScheduleHubModal'
+const FinanceScheduleHubModal = lazy(() => import('@/components/pomodoro/FinanceScheduleHubModal').then(m => ({ default: m.FinanceScheduleHubModal })))
+import type { HubTab } from '@/components/pomodoro/FinanceScheduleHubModal'
 import { buildDeadlinesPayload, type DeadlinesResponse } from '@/utils/deadlineUtils'
 
 type TimerMode = 'pomodoro' | 'shortBreak' | 'longBreak'
@@ -2130,7 +2131,7 @@ export default function PomodoroApp() {
                 onOpenAuth={() => setIsAuthModalOpen(true)}
               />
             ) : (
-              <>
+              <Suspense fallback={<div className="p-6 text-center text-xs text-slate-400 animate-pulse">Đang tải dữ liệu...</div>}>
                 {mobileSection === 'cashflow' && (
                   <DailyCashflowTab standalone onRefresh={loadData} />
                 )}
@@ -2160,7 +2161,7 @@ export default function PomodoroApp() {
                     <FinancialJarsCard initialTab={jarsInitialTab} />
                   </div>
                 )}
-              </>
+              </Suspense>
             )}
           </div>
         )}

@@ -103,11 +103,12 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
   const [walletSyncNote, setWalletSyncNote] = useState<string>('')
   const [submittingWalletSync, setSubmittingWalletSync] = useState<boolean>(false)
 
-  // Inline Transaction Edit State
+  // Inline Transaction Edit State + Quick Filter Pill
   const [editingTxId, setEditingTxId] = useState<number | null>(null)
   const [editTxAmount, setEditTxAmount] = useState<string>('')
   const [editTxDesc, setEditTxDesc] = useState<string>('')
   const [busyTxId, setBusyTxId] = useState<number | null>(null)
+  const [txFilter, setTxFilter] = useState<'all' | 'expense' | 'income'>('all')
 
   const jars = externalJars && externalJars.length > 0 ? externalJars : localJars
   const livingJar = useMemo(
@@ -180,7 +181,7 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
     }
     window.addEventListener('focus', syncLive)
     document.addEventListener('visibilitychange', syncLive)
-    const timer = window.setInterval(syncLive, 12000)
+    const timer = window.setInterval(syncLive, 45000)
     return () => {
       window.removeEventListener('focus', syncLive)
       document.removeEventListener('visibilitychange', syncLive)
@@ -515,10 +516,32 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
     }
   }
 
-  // Group displayed transactions by YYYY-MM-DD for bank-statement clarity
+  const filteredTxs = useMemo(() => {
+    if (txFilter === 'expense') {
+      return displayedTxs.filter((tx) => tx.amount < 0 && tx.transaction_type === 'EXPENSE')
+    }
+    if (txFilter === 'income') {
+      return displayedTxs.filter(
+        (tx) => tx.amount > 0 && tx.transaction_type !== 'TRANSFER' && tx.transaction_type !== 'BALANCE_SYNC'
+      )
+    }
+    return displayedTxs
+  }, [displayedTxs, txFilter])
+
+  const filteredTotalAmount = useMemo(() => {
+    if (txFilter === 'expense') {
+      return filteredTxs.reduce((s, tx) => s + Math.abs(tx.amount), 0)
+    }
+    if (txFilter === 'income') {
+      return filteredTxs.reduce((s, tx) => s + tx.amount, 0)
+    }
+    return 0
+  }, [filteredTxs, txFilter])
+
+  // Group filtered transactions by YYYY-MM-DD for bank-statement clarity
   const groupedTxs = useMemo(() => {
     const groups: Array<{ date: string; items: JarTransaction[] }> = []
-    for (const tx of displayedTxs) {
+    for (const tx of filteredTxs) {
       const d = (tx.transaction_time || tx.created_at || selectedDate).slice(0, 10)
       const last = groups[groups.length - 1]
       if (last && last.date === d) {
@@ -528,7 +551,7 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
       }
     }
     return groups
-  }, [displayedTxs, selectedDate])
+  }, [filteredTxs, selectedDate])
 
   const periodLabel =
     period === 'day'
@@ -1166,14 +1189,48 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
 
       {/* ── KHỐI 4: SAO KÊ BIẾN ĐỘNG SỐ DƯ TỪNG DÒNG (CÓ "VÍ CÒN: ...Đ" + SỬA / XÓA) ── */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/90 p-3.5 sm:p-4 space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-xs sm:text-sm font-extrabold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
             <Calendar className="w-4 h-4 text-blue-500" />
-            <span>Sao Kê Biến Động Ví ({displayedTxs.length} giao dịch)</span>
+            <span>Sao Kê Biến Động Ví ({filteredTxs.length} giao dịch)</span>
           </h4>
-          <span className="text-[11px] text-slate-400">
-            Có số dư Ví sau từng khoản • Bấm 🗑️ để xóa hoàn tiền
-          </span>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {(
+              [
+                { id: 'all', label: 'Tất cả' },
+                { id: 'expense', label: '🧾 Chỉ Chi tiêu' },
+                { id: 'income', label: '🟢 Chỉ Thu nhập' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setTxFilter(f.id)}
+                className={`px-2.5 py-1 text-[11px] font-bold rounded-lg transition cursor-pointer ${
+                  txFilter === f.id
+                    ? f.id === 'expense'
+                      ? 'bg-rose-600 text-white'
+                      : f.id === 'income'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-800 dark:bg-slate-100 text-white dark:text-slate-900'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+            {txFilter !== 'all' && (
+              <span
+                className={`text-[11px] font-extrabold font-mono px-2 py-0.5 rounded-md ${
+                  txFilter === 'expense'
+                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                    : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                }`}
+              >
+                Tổng: {filteredTotalAmount.toLocaleString('vi-VN')}đ
+              </span>
+            )}
+          </div>
         </div>
 
         {groupedTxs.length === 0 ? (

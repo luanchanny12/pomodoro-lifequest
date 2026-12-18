@@ -550,6 +550,9 @@ class FinancialSubGoal(Base):
 class JarTransaction(Base):
     """Lịch sử giao dịch, biến động tiền vào / ra của từng hũ."""
     __tablename__ = "jar_transactions"
+    __table_args__ = (
+        Index("idx_jar_tx_user_time", "user_id", "transaction_time"),
+    )
     id = Column(Integer, primary_key=True, index=True)
     jar_id = Column(Integer, ForeignKey("financial_jars.id"), nullable=True, index=True)
     user_id = Column(Integer, nullable=True, index=True)
@@ -694,6 +697,7 @@ class TelegramChatMessage(Base):
     __tablename__ = "telegram_chat_messages"
     __table_args__ = (
         Index("idx_tg_chat_user_created", "user_id", "created_at"),
+        Index("idx_tg_chat_cid_id", "chat_id", "id"),
     )
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, nullable=True, index=True)

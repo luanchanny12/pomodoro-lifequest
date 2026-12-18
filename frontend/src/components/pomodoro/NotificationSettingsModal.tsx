@@ -55,6 +55,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
   // Telegram & Cloud state
   const [telegramToken, setTelegramToken] = useState<string>('')
   const [telegramChatId, setTelegramChatId] = useState<string>('')
+  const [telegramRoutes, setTelegramRoutes] = useState<Record<string, { chat_id?: string; thread_id?: number | null }>>({})
   const [appPublicUrl, setAppPublicUrl] = useState<string>('')
   const [morningTime, setMorningTime] = useState<string>('08:00')
   const [eveningTime, setEveningTime] = useState<string>('21:30')
@@ -92,6 +93,14 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
         .then((s) => {
           if (s.telegram_bot_token) setTelegramToken(s.telegram_bot_token)
           if (s.telegram_chat_id) setTelegramChatId(s.telegram_chat_id)
+          if ((s as any).telegram_channel_routes) {
+            try {
+              const parsed = JSON.parse((s as any).telegram_channel_routes)
+              if (parsed && typeof parsed === 'object') setTelegramRoutes(parsed)
+            } catch {
+              setTelegramRoutes({})
+            }
+          }
           if (s.app_public_url) setAppPublicUrl(s.app_public_url)
           if (s.morning_reminder_time) setMorningTime(s.morning_reminder_time)
           if (s.evening_reminder_time) setEveningTime(s.evening_reminder_time)
@@ -754,6 +763,35 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
                   <div className="text-[10px] text-emerald-200/80 bg-black/35 px-2.5 py-1.5 rounded-xl border border-white/10">
                     💡 Thử nhắn cho Bot: <i>"Nay tui học môn gì thế?"</i> • <i>"Đi học về mệt ghé ăn phở 45k"</i> • <i>"Tối nay nhắc tui ôn chương 2 nhé"</i>
                   </div>
+                  {Object.keys(telegramRoutes).length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-400/25 space-y-1.5">
+                      <div className="text-[11px] font-bold text-sky-200 flex items-center justify-between">
+                        <span>🗂️ Phòng Telegram Topics đang kết nối</span>
+                        <span className="text-[10px] text-sky-300/80">Đổi bằng /gankenh</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Object.entries(telegramRoutes).map(([rk, info]) => {
+                          const labels: Record<string, string> = {
+                            lich: '📅 Lịch & Thông báo',
+                            taichinh: '💸 Chi tiêu & Hũ Tết',
+                            tamsu: '💬 Tâm sự AI',
+                            pomo: '⏱️ Pomodoro',
+                          }
+                          return (
+                            <span
+                              key={rk}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-black/40 border border-sky-400/30 text-[10px] font-semibold text-sky-100"
+                            >
+                              <span>{labels[rk] || rk}</span>
+                              {info?.thread_id != null && (
+                                <span className="text-sky-300 font-mono">#{info.thread_id}</span>
+                              )}
+                            </span>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Bot Credentials Inputs */}

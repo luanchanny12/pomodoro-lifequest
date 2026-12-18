@@ -194,7 +194,7 @@ export const FinancialJarsCard: React.FC<Props> = ({
     }
     window.addEventListener('focus', syncOnActive)
     document.addEventListener('visibilitychange', syncOnActive)
-    const timer = window.setInterval(syncOnActive, 12000)
+    const timer = window.setInterval(syncOnActive, 45000)
     return () => {
       window.removeEventListener('focus', syncOnActive)
       document.removeEventListener('visibilitychange', syncOnActive)
