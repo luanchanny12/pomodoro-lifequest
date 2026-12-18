@@ -67,33 +67,81 @@ BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
     {"command": "nho", "description": "🧠 Xem & quản lý các thói quen AI đang ghi nhớ về bạn"},
     {"command": "apikey", "description": "🔑 Xem & thêm API Key Gemini xoay vòng không giới hạn"},
     {"command": "clear", "description": "🧹 Xóa lịch sử trò chuyện cũ để đổi chủ đề AI"},
+    {"command": "gankenh", "description": "🗂️ Tách phòng thông báo Lịch / Chi tiêu / Tâm sự (Topics)"},
     {"command": "help", "description": "📋 Mở bảng nút bấm & hướng dẫn nhanh"},
 ]
 
+from contextvars import ContextVar as _ContextVar
 
-def _resolve_setting_for_chat_id(db: Session, chat_id: str) -> Optional[NotificationSetting]:
+_current_telegram_thread_id: _ContextVar[Optional[int]] = _ContextVar("current_telegram_thread_id", default=None)
+
+ROUTE_KEY_LABELS: Dict[str, str] = {
+    "lich": "📅 Lịch học & Thông báo tự động",
+    "taichinh": "💸 Chi tiêu & Hũ Tết",
+    "tamsu": "💬 Tâm sự & Phân tích sâu AI",
+    "pomo": "⏱️ Học tập & Bấm giờ Pomodoro",
+}
+
+
+def _detect_room_role_for_chat(
+    setting: Optional[NotificationSetting],
+    chat_id: str,
+    thread_id: Optional[int],
+) -> Optional[str]:
+    from app.routers.notifications import parse_telegram_channel_routes
+
+    routes = parse_telegram_channel_routes(setting)
+    for r_key, info in routes.items():
+        if not isinstance(info, dict):
+            continue
+        if str(info.get("chat_id", "")).strip() == str(chat_id).strip():
+            r_tid = info.get("thread_id")
+            if (r_tid is None and thread_id is None) or (r_tid is not None and thread_id is not None and int(r_tid) == int(thread_id)):
+                return r_key
+    return None
+
+
+def _resolve_setting_for_chat_id(
+    db: Session,
+    chat_id: str,
+    from_user_id: Optional[str] = None,
+) -> Optional[NotificationSetting]:
     """
-    Tìm đúng NotificationSetting của tài khoản cá nhân thực tế ứng với chat_id.
+    Tìm đúng NotificationSetting của tài khoản cá nhân thực tế ứng với chat_id (hoặc from_user_id khi nhắn trong Nhóm/Topic).
     Nếu từng có bản ghi admin cũ trùng chat_id, luôn ưu tiên tài khoản cá nhân đang bật và mới cập nhật nhất.
     """
+    def _pick_best(rows_list: List[NotificationSetting]) -> Optional[NotificationSetting]:
+        if not rows_list:
+            return None
+        if len(rows_list) == 1:
+            return rows_list[0]
+        for s in rows_list:
+            if not s.user_id:
+                continue
+            u = db.query(User).filter(User.id == s.user_id).first()
+            if u and (u.username or "").lower() != "admin":
+                return s
+        return rows_list[0]
+
     rows = (
         db.query(NotificationSetting)
         .filter(NotificationSetting.telegram_chat_id == chat_id)
         .order_by(NotificationSetting.telegram_enabled.desc(), NotificationSetting.updated_at.desc(), NotificationSetting.id.desc())
         .all()
     )
-    if not rows:
-        return None
-    if len(rows) == 1:
-        return rows[0]
+    found = _pick_best(rows)
+    if found:
+        return found
 
-    for s in rows:
-        if not s.user_id:
-            continue
-        u = db.query(User).filter(User.id == s.user_id).first()
-        if u and (u.username or "").lower() != "admin":
-            return s
-    return rows[0]
+    if from_user_id and str(from_user_id).strip() != str(chat_id).strip():
+        owner_rows = (
+            db.query(NotificationSetting)
+            .filter(NotificationSetting.telegram_chat_id == str(from_user_id).strip())
+            .order_by(NotificationSetting.telegram_enabled.desc(), NotificationSetting.updated_at.desc(), NotificationSetting.id.desc())
+            .all()
+        )
+        return _pick_best(owner_rows)
+    return None
 
 
 def register_telegram_bot_commands(token: str) -> dict:
@@ -114,13 +162,17 @@ def send_telegram_interactive_msg(
     text: str,
     reply_markup: Optional[Dict[str, Any]] = None,
     parse_mode: Optional[str] = "HTML",
+    message_thread_id: Optional[int] = None,
 ) -> dict:
-    """Gửi tin nhắn Telegram kèm bàn phím inline hoặc markup tương tác (tự fallback plain text nếu lỗi thẻ HTML)."""
+    """Gửi tin nhắn Telegram kèm bàn phím inline hoặc markup tương tác (hỗ trợ Topic message_thread_id & tự fallback plain text)."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     body: Dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
     }
+    eff_tid = message_thread_id if message_thread_id is not None else _current_telegram_thread_id.get()
+    if eff_tid is not None:
+        body["message_thread_id"] = int(eff_tid)
     if parse_mode:
         body["parse_mode"] = parse_mode
     if reply_markup:
@@ -138,16 +190,32 @@ def send_telegram_interactive_msg(
     except urllib.error.HTTPError as he:
         err_txt = he.read().decode("utf-8", errors="ignore")
         if parse_mode and "can't parse entities" in err_txt.lower():
-            return send_telegram_interactive_msg(token, chat_id, text, reply_markup=reply_markup, parse_mode=None)
+            return send_telegram_interactive_msg(
+                token,
+                chat_id,
+                text,
+                reply_markup=reply_markup,
+                parse_mode=None,
+                message_thread_id=eff_tid,
+            )
         return {"ok": False, "error": err_txt}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
-def send_telegram_chat_action(token: str, chat_id: str, action: str = "typing") -> dict:
+def send_telegram_chat_action(
+    token: str,
+    chat_id: str,
+    action: str = "typing",
+    message_thread_id: Optional[int] = None,
+) -> dict:
     """Hiển thị trạng thái 'Bot đang gõ...' (typing) trên Telegram trong lúc chờ AI suy nghĩ."""
     url = f"https://api.telegram.org/bot{token}/sendChatAction"
-    payload = json.dumps({"chat_id": chat_id, "action": action}).encode("utf-8")
+    body: Dict[str, Any] = {"chat_id": chat_id, "action": action}
+    eff_tid = message_thread_id if message_thread_id is not None else _current_telegram_thread_id.get()
+    if eff_tid is not None:
+        body["message_thread_id"] = int(eff_tid)
+    payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
@@ -328,13 +396,16 @@ def _run_ai_conversation_worker(
     media_file_id: Optional[str] = None,
     media_default_mime: str = "image/jpeg",
     media_kind: Optional[str] = None,
+    message_thread_id: Optional[int] = None,
+    room_role: Optional[str] = None,
 ) -> None:
-    """Chạy hội thoại AI (hỗ trợ cả Text, Voice 🎙️ & Ảnh chụp bill 📸) với phiên DB độc lập."""
+    """Chạy hội thoại AI (hỗ trợ cả Text, Voice 🎙️, Ảnh 📸 & Topic tách bộ nhớ riêng) với phiên DB độc lập."""
     from app.services.telegram_ai_service import (
         download_telegram_media_as_inline_part,
         handle_natural_telegram_conversation,
     )
 
+    tid_tok = _current_telegram_thread_id.set(message_thread_id)
     worker_db = SessionLocal()
     try:
         media_part = None
@@ -345,14 +416,16 @@ def _run_ai_conversation_worker(
                 default_mime=media_default_mime,
             )
         user_obj = worker_db.query(User).filter(User.id == user_id).first() if user_id else None
+        memory_chat_key = f"{chat_id}:t{message_thread_id}" if message_thread_id is not None else chat_id
         result = handle_natural_telegram_conversation(
             db=worker_db,
             user=user_obj,
-            chat_id=chat_id,
+            chat_id=memory_chat_key,
             user_text=user_text,
             update_id=update_id,
             media_part=media_part,
             media_kind=media_kind,
+            room_role=room_role,
         )
         if not result:
             return
@@ -363,6 +436,7 @@ def _run_ai_conversation_worker(
             send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=attach_markup)
     finally:
         worker_db.close()
+        _current_telegram_thread_id.reset(tid_tok)
 
 
 @router.post("/telegram-webhook")
@@ -396,10 +470,14 @@ def process_telegram_update_payload(
         data = cq.get("data", "")
         msg = cq.get("message", {})
         chat_id = str(msg.get("chat", {}).get("id", ""))
+        from_user_id = str((cq.get("from") or {}).get("id", "")) or None
+        raw_tid = msg.get("message_thread_id")
+        thread_id = int(raw_tid) if raw_tid is not None else None
         message_id = msg.get("message_id")
+        _current_telegram_thread_id.set(thread_id)
 
-        # Tìm user tương ứng với chat_id (ưu tiên tài khoản cá nhân thực tế, tránh lấy nhầm admin trống)
-        setting = _resolve_setting_for_chat_id(db, chat_id)
+        # Tìm user tương ứng với chat_id hoặc from_user_id (hỗ trợ cả DM lẫn Nhóm/Topic)
+        setting = _resolve_setting_for_chat_id(db, chat_id, from_user_id=from_user_id)
         token = setting.telegram_bot_token if setting else None
         user_id = setting.user_id if setting else None
 
@@ -1123,14 +1201,19 @@ def process_telegram_update_payload(
     if "message" in body:
         msg = body["message"]
         chat_id = str(msg.get("chat", {}).get("id", ""))
+        from_user_id = str((msg.get("from") or {}).get("id", "")) or None
+        raw_tid = msg.get("message_thread_id")
+        thread_id = int(raw_tid) if raw_tid is not None else None
+        _current_telegram_thread_id.set(thread_id)
         text = (msg.get("text") or "").strip()
         caption = (msg.get("caption") or "").strip()
         voice_obj = msg.get("voice") or msg.get("audio")
         photos = msg.get("photo") or []
 
-        setting = _resolve_setting_for_chat_id(db, chat_id)
+        setting = _resolve_setting_for_chat_id(db, chat_id, from_user_id=from_user_id)
         token = setting.telegram_bot_token if setting else None
         user_id = setting.user_id if setting else None
+        room_role = _detect_room_role_for_chat(setting, chat_id, thread_id) if setting else None
 
         if not token:
             return {"ok": True}
@@ -1159,6 +1242,8 @@ def process_telegram_update_payload(
                         media_fid,
                         default_mime,
                         media_kind,
+                        thread_id,
+                        room_role,
                     )
                 else:
                     _run_ai_conversation_worker(
@@ -1170,6 +1255,8 @@ def process_telegram_update_payload(
                         media_file_id=media_fid,
                         media_default_mime=default_mime,
                         media_kind=media_kind,
+                        message_thread_id=thread_id,
+                        room_role=room_role,
                     )
             return {"ok": True}
 
@@ -1242,6 +1329,65 @@ def process_telegram_update_payload(
 
         if text_lower in ["/phicodinh", "phí cố định", "phi co dinh", "📌 phí cố định"]:
             _dispatch_quick_view_command(db, token, chat_id, user_id, "phicodinh")
+            return {"ok": True}
+
+        # Lệnh /gankenh để tách phòng Thông báo Lịch / Chi tiêu / Tâm sự / Pomodoro (Telegram Topics / Nhóm riêng)
+        if text_lower == "/gankenh" or text_lower.startswith("/gankenh "):
+            from app.routers.notifications import parse_telegram_channel_routes
+
+            parts_gk = text_lower.split()
+            arg_gk = parts_gk[1] if len(parts_gk) >= 2 else "xem"
+            routes = parse_telegram_channel_routes(setting)
+
+            if arg_gk in ("lich", "taichinh", "tamsu", "pomo"):
+                routes[arg_gk] = {"chat_id": chat_id, "thread_id": thread_id}
+                setting.telegram_channel_routes = json.dumps(routes, ensure_ascii=False)
+                db.commit()
+                tid_note = f" (Topic #{thread_id})" if thread_id is not None else " (Phòng chính)"
+                send_telegram_interactive_msg(
+                    token,
+                    chat_id,
+                    f"✅ <b>Đã gắn phòng này làm kênh {ROUTE_KEY_LABELS[arg_gk]}!</b>\n"
+                    f"• Mã phòng: <code>{chat_id}</code>{tid_note}\n"
+                    f"• Từ giờ mọi nội dung của luồng này sẽ đi đúng phòng này, không làm loãng các phòng khác nhé {friendly_name}!",
+                )
+                return {"ok": True}
+
+            if arg_gk in ("xoa", "go", "reset"):
+                target_rm = parts_gk[2] if len(parts_gk) >= 3 else "all"
+                if target_rm == "all":
+                    routes = {}
+                elif target_rm in routes:
+                    routes.pop(target_rm, None)
+                setting.telegram_channel_routes = json.dumps(routes, ensure_ascii=False) if routes else None
+                db.commit()
+                send_telegram_interactive_msg(
+                    token,
+                    chat_id,
+                    f"🧹 <b>Đã gỡ cấu hình phân luồng ({target_rm})!</b> Các thông báo sẽ quay lại chat riêng 1-1 mặc định.",
+                )
+                return {"ok": True}
+
+            # Mặc định: xem danh sách kênh đang gắn + hướng dẫn siêu ngắn
+            status_lines = ["🗂️ <b>PHÂN LUỒNG PHÒNG TELEGRAM (CHỐNG LOÃNG THÔNG BÁO):</b>\n"]
+            for rk, rlabel in ROUTE_KEY_LABELS.items():
+                entry = routes.get(rk)
+                if isinstance(entry, dict) and entry.get("chat_id"):
+                    t_s = f" • Topic #{entry['thread_id']}" if entry.get("thread_id") is not None else ""
+                    status_lines.append(f"• {rlabel}: ✅ Đã gắn (<code>{entry['chat_id']}</code>{t_s})")
+                else:
+                    status_lines.append(f"• {rlabel}: <i>Chat riêng 1-1 mặc định</i>")
+            status_lines.append(
+                "\n💡 <b>Cách tách phòng trong 10 giây:</b>\n"
+                "1) Tạo 1 Nhóm riêng có bạn + Bot (quyền Admin) → bật <b>Topics (Chủ đề)</b>.\n"
+                "2) Vào từng Topic gõ đúng 1 lệnh:\n"
+                "   • <code>/gankenh lich</code> → Nhận toàn bộ nhắc lịch học, deadline, sáng/tối, Weekly Review\n"
+                "   • <code>/gankenh taichinh</code> → Phòng riêng ghi chi tiêu, Hũ Tết, Phí cố định\n"
+                "   • <code>/gankenh tamsu</code> → Phòng riêng tâm sự & phân tích sâu (bộ nhớ tách biệt!)\n"
+                "   • <code>/gankenh pomo</code> → Phòng bấm giờ Pomodoro (tùy chọn)\n"
+                "   • <code>/gankenh xoa all</code> → Gỡ hết để về lại 1 khung chat như cũ"
+            )
+            send_telegram_interactive_msg(token, chat_id, "\n".join(status_lines))
             return {"ok": True}
 
         if text_lower in ["/dubao", "dự báo", "du bao", "🔮 dự báo"]:
@@ -1440,9 +1586,22 @@ def process_telegram_update_payload(
                 chat_id,
                 text,
                 update_id,
+                None,
+                "image/jpeg",
+                None,
+                thread_id,
+                room_role,
             )
         else:
-            _run_ai_conversation_worker(user_id, token, chat_id, text, update_id)
+            _run_ai_conversation_worker(
+                user_id,
+                token,
+                chat_id,
+                text,
+                update_id,
+                message_thread_id=thread_id,
+                room_role=room_role,
+            )
         return {"ok": True}
 
     return {"ok": True}

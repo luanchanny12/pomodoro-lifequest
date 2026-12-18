@@ -1475,13 +1475,33 @@ def check_and_complete_due_telegram_pomodoros(db: Session) -> int:
     completed_count = 0
     for timer in due_list:
         try:
-            setting = _resolve_setting_for_chat_id(db, timer.chat_id)
+            raw_t_cid = str(timer.chat_id or "")
+            parsed_tid = None
+            base_cid = raw_t_cid
+            if ":t" in raw_t_cid:
+                b_part, t_part = raw_t_cid.rsplit(":t", 1)
+                base_cid = b_part
+                try:
+                    parsed_tid = int(t_part)
+                except Exception:
+                    parsed_tid = None
+            setting = (
+                db.query(NotificationSetting).filter(NotificationSetting.user_id == timer.user_id).first()
+                if timer.user_id
+                else _resolve_setting_for_chat_id(db, base_cid)
+            )
             token = (setting.telegram_bot_token or "").strip() if setting else ""
             user_obj = db.query(User).filter(User.id == timer.user_id).first() if timer.user_id else None
             friendly = resolve_friendly_first_name(user_obj)
             res = finish_telegram_pomodoro_timer(db, timer, early=False)
             completed_count += 1
             if token:
+                from app.routers.notifications import resolve_telegram_route
+
+                pomo_cid, pomo_tid = resolve_telegram_route(setting, "pomo")
+                has_pomo_route = bool(setting and getattr(setting, "telegram_channel_routes", None) and '"pomo"' in setting.telegram_channel_routes)
+                target_p_cid = pomo_cid if has_pomo_route else base_cid
+                target_p_tid = pomo_tid if has_pomo_route else parsed_tid
                 gid_code = timer.goal_id or 0
                 next_kb = {
                     "inline_keyboard": [
@@ -1505,7 +1525,16 @@ def check_and_complete_due_telegram_pomodoros(db: Session) -> int:
                     f"• 📌 <b>Phân loại:</b> {html.escape(res['mode_tag'])}\n\n"
                     f"<i>Đứng dậy vươn vai, uống ngụm nước nghỉ giải lao 5–10 phút nha {friendly}! Tui đồng bộ thẳng lên Web cho {friendly} rồi đó!</i>"
                 )
-                send_telegram_interactive_msg(token, timer.chat_id, alert_html, reply_markup=next_kb)
+                if target_p_tid is not None:
+                    send_telegram_interactive_msg(
+                        token,
+                        target_p_cid,
+                        alert_html,
+                        reply_markup=next_kb,
+                        message_thread_id=target_p_tid,
+                    )
+                else:
+                    send_telegram_interactive_msg(token, target_p_cid, alert_html, reply_markup=next_kb)
         except Exception as exc:
             logger.warning(f"Failed completing due Telegram Pomodoro {timer.id}: {exc}")
     return completed_count
@@ -2717,6 +2746,7 @@ def handle_natural_telegram_conversation(
     update_id: Optional[int] = None,
     media_part: Optional[Dict[str, Any]] = None,
     media_kind: Optional[str] = None,
+    room_role: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Xử lý trọn vẹn 1 lượt trò chuyện AI cá nhân hóa trên Telegram (hỗ trợ cả Text, Voice & Ảnh chụp bill/lịch):
@@ -2796,6 +2826,12 @@ def handle_natural_telegram_conversation(
 
     setting = db.query(NotificationSetting).filter(NotificationSetting.user_id == uid).first() if uid else None
     live_context = build_user_live_context(db, user, setting=setting)
+    if room_role == "taichinh":
+        live_context += "\n\n[NGỮ CẢNH PHÒNG CHAT]: Người dùng đang ở phòng riêng **💸 Chi Tiêu & Hũ Tết** — hãy tập trung tối đa vào số liệu Thu–Chi, Phí cố định, Hũ Tết & Dự báo tài chính."
+    elif room_role == "tamsu":
+        live_context += "\n\n[NGỮ CẢNH PHÒNG CHAT]: Người dùng đang ở phòng riêng **💬 Tâm Sự & Phân Tích Sâu** — hãy ưu tiên đồng cảm sâu sắc, gỡ rối tâm lý, chiến lược học tập & cân bằng cuộc sống (chế độ Deep Coaching)."
+    elif room_role == "pomo":
+        live_context += "\n\n[NGỮ CẢNH PHÒNG CHAT]: Người dùng đang ở phòng riêng **⏱️ Học Tập & Pomodoro** — hãy tập trung vào bấm giờ học, tiến độ mục tiêu lớn & chống xao nhãng."
     extra_keys_db = (getattr(setting, "extra_gemini_keys", None) or "").strip() if setting else None
     ctx_tok = _current_extra_keys_var.set(extra_keys_db or None)
     try:

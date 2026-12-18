@@ -483,6 +483,7 @@ class NotificationSetting(Base):
     pre_class_reminder_minutes = Column(Integer, default=60)
     ai_persona_memory = Column(Text, nullable=True)  # Ghi nhớ cá nhân hóa riêng của từng user từ các cuộc tâm sự
     extra_gemini_keys = Column(Text, nullable=True)  # Các Gemini API Key phụ xoay vòng hạn mức (lưu trên DB Cloud)
+    telegram_channel_routes = Column(Text, nullable=True)  # JSON định tuyến Telegram Topics/Nhóm: {"lich": {"chat_id": ..., "thread_id": ...}, ...}
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

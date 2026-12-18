@@ -138,9 +138,50 @@ def _deduplicate_daily_tasks(raw_tasks: list) -> list:
     return deduped
 
 
-def send_telegram_msg(token: str, chat_id: str, message: str, reply_markup: Optional[dict] = None) -> dict:
+def parse_telegram_channel_routes(setting: Optional[NotificationSetting]) -> dict:
+    """Đọc JSON cấu hình định tuyến Telegram Topics / Nhóm riêng từ NotificationSetting."""
+    if not setting:
+        return {}
+    raw = (getattr(setting, "telegram_channel_routes", None) or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_telegram_route(setting: Optional[NotificationSetting], route_key: str) -> tuple:
+    """
+    Trả về `(target_chat_id, target_thread_id)` cho luồng `route_key` (`lich` | `taichinh` | `tamsu` | `pomo`).
+    Nếu chưa gắn phòng riêng -> tự động fallback về `(setting.telegram_chat_id, None)`.
+    """
+    default_chat = (getattr(setting, "telegram_chat_id", None) or "").strip() if setting else ""
+    routes = parse_telegram_channel_routes(setting)
+    entry = routes.get((route_key or "").strip().lower())
+    if isinstance(entry, dict) and entry.get("chat_id"):
+        cid = str(entry["chat_id"]).strip()
+        tid_raw = entry.get("thread_id")
+        try:
+            tid = int(tid_raw) if tid_raw is not None and str(tid_raw).strip() != "" else None
+        except Exception:
+            tid = None
+        return cid, tid
+    return default_chat, None
+
+
+def send_telegram_msg(
+    token: str,
+    chat_id: str,
+    message: str,
+    reply_markup: Optional[dict] = None,
+    message_thread_id: Optional[int] = None,
+) -> dict:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     body: dict = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
+    if message_thread_id is not None:
+        body["message_thread_id"] = int(message_thread_id)
     if reply_markup:
         body["reply_markup"] = reply_markup
     payload = json.dumps(body).encode("utf-8")
@@ -522,6 +563,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
         chat_id = (setting.telegram_chat_id or "").strip()
         if not bot_token or not chat_id:
             continue
+        alert_chat_id, alert_thread_id = resolve_telegram_route(setting, "lich")
 
         app_url = (setting.app_public_url or os.getenv("APP_PUBLIC_URL") or "https://pomodoro-lifequest.vercel.app").rstrip("/")
         morning_time = setting.morning_reminder_time or "08:00"
@@ -621,7 +663,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 except Exception:
                     pass
             try:
-                send_telegram_msg(bot_token, chat_id, msg)
+                send_telegram_msg(bot_token, alert_chat_id, msg, message_thread_id=alert_thread_id)
                 if morning_due:
                     setting.last_morning_sent_date = today_str
                     db.commit()
@@ -679,9 +721,9 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                     }
             try:
                 if ev_kb:
-                    send_telegram_msg(bot_token, chat_id, msg, reply_markup=ev_kb)
+                    send_telegram_msg(bot_token, alert_chat_id, msg, reply_markup=ev_kb, message_thread_id=alert_thread_id)
                 else:
-                    send_telegram_msg(bot_token, chat_id, msg)
+                    send_telegram_msg(bot_token, alert_chat_id, msg, message_thread_id=alert_thread_id)
                 if evening_due:
                     setting.last_evening_sent_date = today_str
                     db.commit()
@@ -706,7 +748,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 today_vn=today_vn,
             )
             try:
-                send_telegram_msg(bot_token, chat_id, msg)
+                send_telegram_msg(bot_token, alert_chat_id, msg, message_thread_id=alert_thread_id)
                 setting.last_deadline_nudge_date = today_str
                 db.commit()
                 sent_any = True
@@ -730,7 +772,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 today_vn=today_vn,
             )
             try:
-                send_telegram_msg(bot_token, chat_id, msg)
+                send_telegram_msg(bot_token, alert_chat_id, msg, message_thread_id=alert_thread_id)
                 setting.last_interval_sent_at = datetime.datetime.utcnow()
                 db.commit()
                 sent_any = True
@@ -748,7 +790,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                 school_msg, class_count = _build_school_daily_message(db, setting.user_id, display_name, today_vn, app_url)
                 if class_count > 0:
                     try:
-                        send_telegram_msg(bot_token, chat_id, school_msg)
+                        send_telegram_msg(bot_token, alert_chat_id, school_msg, message_thread_id=alert_thread_id)
                         setting.last_school_daily_sent_date = today_str
                         db.commit()
                         sent_any = True
@@ -790,7 +832,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                         ]]
                     }
                     try:
-                        send_telegram_msg(bot_token, chat_id, pre_msg, reply_markup=kb)
+                        send_telegram_msg(bot_token, alert_chat_id, pre_msg, reply_markup=kb, message_thread_id=alert_thread_id)
                         if att is None:
                             att = SchoolClassAttendance(
                                 user_id=setting.user_id,
@@ -883,7 +925,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                             [{"text": "🧠 Hỏi AI lập chiến lược tuần tới", "callback_data": "ai_deep_review"}]
                         ]
                     }
-                    send_telegram_msg(bot_token, chat_id, weekly_msg, reply_markup=weekly_kb)
+                    send_telegram_msg(bot_token, alert_chat_id, weekly_msg, reply_markup=weekly_kb, message_thread_id=alert_thread_id)
                     db.add(
                         TelegramChatMessage(
                             user_id=setting.user_id,
@@ -1168,7 +1210,8 @@ def test_telegram_notification(
 
 def _send_telegram_with_friendly_errors(bot_token: str, chat_id: str, msg: str) -> None:
     try:
-        res = send_telegram_msg(bot_token, chat_id, msg)
+        test_chat_id, test_thread_id = resolve_telegram_route(setting, "lich")
+        res = send_telegram_msg(bot_token, test_chat_id, msg, message_thread_id=test_thread_id)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail="Lỗi Telegram: " + str(res))
     except HTTPException:

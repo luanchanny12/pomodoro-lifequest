@@ -98,6 +98,7 @@ def ensure_schema_columns(db_engine):
         ("notification_settings", "pre_class_reminder_minutes", "INTEGER DEFAULT 60"),
         ("notification_settings", "ai_persona_memory", "TEXT"),
         ("notification_settings", "extra_gemini_keys", "TEXT"),
+        ("notification_settings", "telegram_channel_routes", "TEXT"),
         ("players", "user_id", "INTEGER"),
         ("study_session_logs", "user_id", "INTEGER"),
         ("users", "is_admin", "BOOLEAN DEFAULT FALSE"),
