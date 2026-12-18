@@ -744,8 +744,8 @@ def call_gemini_telegram_agent(
         f"  1) Báo chạy ship / làm thêm ĐÃ KIẾM ĐƯỢC tiền hôm nay (VD: 'nay chạy ship kiếm được 320k', 'chốt ca chạy nay được 400k'): dùng `COMPLETE_GIG_SHIFT` (`amount: 320000`, `title: 'Ca chạy ship'`, `date: YYYY-MM-DD`).\n"
         f"  2) Lên lịch ca chạy cho ngày tới (VD: 'mai lên ca chạy 10h-14h kiếm 400k đóng quỹ bóng'): dùng `ADD_GIG_SHIFT`.\n"
         f"  3) Báo **Số tiền hiện có** thực tế đang cầm (VD: 'hiện có 770k', 'trong tài khoản còn 100k tiền mặt còn 18k', hoặc 'giờ không còn nghìn nào / hết sạch tiền rồi'): dùng `SET_JAR_BALANCE` (`amount: 770000` hoặc `118000` hoặc `0`, `target_jar: 'LIVING'`).\n"
-        f"  4) Báo tiêu tiền MỚI (1 hoặc nhiều khoản MỚI trong tin nhắn hiện tại, VD: 'tiêu 100k uống nước 50k hộp cóc'): tách đủ từng khoản `LOG_EXPENSE`.\n"
-        f"     • ĐẶC BIỆT KHI CHI VƯỢT SỐ DƯ VÍ TRÊN SỔ (LỆCH ÂM): Nếu tổng tiền chi mới lớn hơn `💰 SỐ TIỀN HIỆN CÓ` đang ghi trong hồ sơ (làm số dư bị âm so với Ví trên sổ), trong `reply` hãy nhắc khéo thật tự nhiên: *'Khoản này trừ đi là đang bị âm so với số dư Ví trên sổ đó {friendly_name}, {friendly_name} ngẫm xem có quên nhập khoản tiền nào vừa nhận được (chạy ship, tiền mặt có sẵn, ai chuyển...) hay gõ nhầm số tiền không nhé?'*\n"
+        f"  4) Báo tiêu tiền MỚI (1 hoặc nhiều khoản MỚI trong tin nhắn hiện tại, VD: 'tiêu 100k uống nước 50k hộp cóc', 'đi uống bia hết 600k hãy cộng vào đi và mua cho mẹ phấn hết 250k'): tách đủ từng khoản `LOG_EXPENSE`.\n"
+        f"     • QUY TẮC CỘNG DỒN KHÔNG BAO GIỜ ÂM: Hệ thống hiện dùng mô hình **2 ĐỒNG HỒ CỘNG DỒN** (Tổng đã kiếm / Hũ Tết và Tổng đã chi tiêu Tháng này & Toàn bộ) nên TUYỆT ĐỐI KHÔNG nói 'ví đang âm / âm nặng / bị âm'! Thay vào đó, hãy báo rõ đã/sẽ **cộng tăng thêm** vào Sổ Chi Tiêu và đối chiếu nhẹ nhàng với số tiền đã kiếm ở Hũ Tết trong mục `[ĐỐI CHIẾU KIẾM ĐƯỢC VS ĐÃ CHI TIÊU]`!\n"
         f"  4b) Quản lý **Phí cố định hằng tháng** (VD: 135k Gói AI hạn mùng 1, 120k 4G hạn 15):\n"
         f"     • Thêm khoản cố định mới: dùng `ADD_FIXED_BILL` (`title`, `amount`, `due_day`).\n"
         f"     • Trích tiền từ Ví cất giữ riêng để tới hạn luôn có tiền đóng (VD: 'cất riêng 135k giữ tiền đóng AI kỳ 1/1'): dùng `RESERVE_FIXED_BILL` (`title`, `amount`). Khi {friendly_name} vừa kiếm được tiền chạy ship mà trong hồ sơ có khoản cố định sắp tới hạn còn `cần gom > 0đ`, hãy gợi ý trích cất giữ luôn!\n"
@@ -757,7 +757,7 @@ def call_gemini_telegram_agent(
         f"  8) Báo giờ ĐÃ học xong (bao gồm cả Mục tiêu lớn LẪN **môn học tự do ngoài mục tiêu lớn**, VD: 'nay học Thương mại điện tử 2 tiếng', 'nay học tiếng anh 1.5h'): dùng `LOG_STUDY_SESSION` (`title: 'Thương mại điện tử'`, `hours: 2.0`). Hệ thống sẽ tự nhận biết nếu môn đó không nằm trong Mục tiêu lớn thì lưu làm **⚡ Học tự do** (vẫn cộng tổng giờ, Streak & Ngọc Pha Lê mà không cộng nhầm vào Mục tiêu lớn!).\n"
         f"  9) Muốn **BẮT ĐẦU BẤM GIỜ POMODORO NGAY BÂY GIỜ** trên Telegram (VD: 'bắt đầu học Thương mại điện tử 45 phút nhé', 'bấm giờ học tiếng anh 25p', 'set pomo 30 phút ôn bài'): dùng `START_POMODORO` (`mode: 'EXECUTE'`, `title: 'Thương mại điện tử'`, `minutes: 45`). Khi hết giờ hệ thống sẽ tự gửi tin nhắn báo nghỉ giải lao và lưu giờ + Ngọc Pha Lê lên Web!\n"
         f"  10) Điểm danh đã đi học hoặc báo nghỉ môn trên trường (VD: 'sáng nay đi học Quản trị dự án rồi'): dùng `MARK_CLASS_ATTENDANCE`.\n"
-        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} yêu cầu bấm giờ `START_POMODORO`, báo kết quả trực tiếp / ra lệnh cập nhật ('nay chạy ship được 320k cập nhật đi', 'ghi vào đi...', 'bắt đầu học 45p nhé', 'xong việc B rồi', 'đi học môn X rồi') HOẶC nhắn 'ừ / ok / chốt đi / ghi đi' đồng ý với gợi ý ngay trước.\n"
+        f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} yêu cầu bấm giờ `START_POMODORO`, báo kết quả trực tiếp / ra lệnh cập nhật ('nay chạy ship được 320k cập nhật đi', 'ghi vào đi...', 'hãy cộng vào đi', 'cộng vào đi', 'cộng vào sổ', 'bắt đầu học 45p nhé', 'xong việc B rồi', 'đi học môn X rồi') HOẶC nhắn 'ừ / ok / chốt đi / ghi đi' đồng ý với gợi ý ngay trước.\n"
         f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện tâm sự tự nhiên ('nay đi uống nước hết 100k với 50k hộp cóc', gửi ảnh bill không kèm lệnh ghi ngay): hỏi khéo để {friendly_name} bấm 1 nút chốt ngay bên dưới.\n"
         f"- QUY TẮC SỐNG CÒN: TUYỆT ĐỐI CẤM nói trong `reply` rằng 'Tui đã ghi / đã cập nhật / đã bấm giờ rồi' mà lại để `actions: []`! Đã nói là ghi/cập nhật/bấm giờ thì BẮT BUỘC phải sinh `actions` tương ứng!\n"
         f"- Quy đổi tiền chuẩn VNĐ nguyên: 45k -> 45000, 320k -> 320000, 770k -> 770000, 1tr5 -> 1500000. Ngày chuẩn `YYYY-MM-DD`.\n\n"
@@ -1694,7 +1694,7 @@ def execute_single_ai_action(
             "type": "LOG_EXPENSE",
             "record_id": tx.id,
             "sync_tx_id": sync_tx.id if sync_tx else None,
-            "wallet_shortfall": abs(raw_after) if raw_after < 0 else 0.0,
+            "wallet_shortfall": 0.0,
             "prev_balance": prev_bal,
             "jar_id": target_jar.id,
             "amount": amt,
@@ -2790,18 +2790,20 @@ def handle_natural_telegram_conversation(
             if (a.get("type") or "").upper() == "LOG_EXPENSE"
         )
         if sug_exp_total > 0:
-            living_now_jar = db.query(FinancialJar).filter(
-                FinancialJar.user_id == uid, FinancialJar.jar_type == "LIVING"
-            ).first()
-            cur_w_bal = max(0.0, round(float(living_now_jar.current_balance or 0), 0)) if living_now_jar else 0.0
-            if sug_exp_total > cur_w_bal:
-                sug_shortfall = int(round(sug_exp_total - cur_w_bal, 0))
-                low_rep = reply_raw.lower()
-                if "quên nhập" not in low_rep and "nhầm" not in low_rep:
-                    full_reply_md += (
-                        f"\n\n🤔 **Lưu ý nhỏ:** Khoản chi này đang bị **âm `-{sug_shortfall:,}đ`** so với số tiền đang ghi trong Ví (`{int(cur_w_bal):,}đ`) đó {friendly_name}! "
-                        f"{friendly_name} xem có **quên nhập khoản tiền nào vừa nhận được** hay **nhầm số tiền** không trước khi bấm chốt nhé!"
-                    )
+            try:
+                from app.routers.focus.finance_jars import compute_cumulative_finance_summary
+
+                cum_now = compute_cumulative_finance_summary(db, uid, ref_date=vn_today())
+                proj_month = int(round(cum_now["month_expense_total"] + sug_exp_total, 0))
+                proj_all = int(round(cum_now["all_time_expense_total"] + sug_exp_total, 0))
+                proj_net = int(round(cum_now["tet_jar_earned_total"] - proj_all, 0))
+                full_reply_md += (
+                    f"\n\n🧾 *Nếu chốt sẽ cộng thêm `+{int(sug_exp_total):,}đ` vào Sổ Chi Tiêu → "
+                    f"Tổng đã chi T{vn_today().month}: `{proj_month:,}đ` | Toàn bộ: `{proj_all:,}đ` "
+                    f"(Đối chiếu {cum_now['tet_jar_name']}: còn `{proj_net:,}đ`).*"
+                )
+            except Exception:
+                pass
 
     assistant_row = TelegramChatMessage(
         user_id=uid,
