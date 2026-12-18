@@ -1377,6 +1377,112 @@ def test_2d_round_robin_multi_key_and_4_model_pool_rotation(monkeypatch):
     assert sum(1 for u in called_urls if "bad_render_key_FA00" in u) == 1
 
 
+def test_deep_analytics_context_cot_follow_ups_and_phantich(tg_ai_user, monkeypatch):
+    from app.database import SessionLocal
+    from app.models import TetEarningPlan
+    from app.models_auth import User
+    from app.routers.focus.common import vn_today
+    from app.services import telegram_ai_service as ai_svc
+    from app.routers.focus import telegram_chat
+
+    headers = tg_ai_user["headers"]
+    chat_id = tg_ai_user["chat_id"]
+    uid = tg_ai_user["user_id"]
+
+    # Seed Hũ Tết, 30-day expense, and TetEarningPlan
+    jars = client.get("/api/finance/jars", headers=headers).json()
+    living = next(j for j in jars if j["jar_type"] == "LIVING")
+    tet = next(j for j in jars if j["jar_type"] == "TET")
+    client.post("/api/finance/income", headers=headers, json={"amount": 2000000, "jar_id": tet["id"], "description": "Chạy ship Tết"})
+    client.post(
+        "/api/finance/expense",
+        headers=headers,
+        json={"amount": 600000, "jar_id": living["id"], "category": "an_uong", "description": "Uống bia cùng bạn", "cumulative_only": True},
+    )
+
+    db = SessionLocal()
+    try:
+        plan = db.query(TetEarningPlan).filter(TetEarningPlan.user_id == uid).first()
+        if not plan:
+            plan = TetEarningPlan(
+                user_id=uid,
+                plan_name="Kế hoạch Tết",
+                tet_target_amount=15000000,
+                tet_date=vn_today() + datetime.timedelta(days=45),
+            )
+            db.add(plan)
+            db.commit()
+        user_obj = db.query(User).filter(User.id == uid).first()
+        ctx = ai_svc.build_user_live_context(db, user_obj)
+    finally:
+        db.close()
+
+    assert "[NHỊP ĐỘ TẬP TRUNG POMODORO & TỐC ĐỘ MỤC TIÊU 14 NGÀY]" in ctx
+    assert "[PHÂN TÍCH XU HƯỚNG CHI TIÊU 30 NGÀY & 10 KHOẢN CHI GẦN NHẤT]" in ctx
+    assert "Uống bia cùng bạn" in ctx
+    assert "[ĐƯỜNG BĂNG MỤC TIÊU TẾT (TET RUNWAY)]" in ctx
+    assert "thinking" in ai_svc.TELEGRAM_AGENT_SCHEMA["properties"]
+    assert "follow_up_prompts" in ai_svc.TELEGRAM_AGENT_SCHEMA["properties"]
+
+    sent_msgs = []
+    monkeypatch.setattr(telegram_chat, "send_telegram_chat_action", lambda *a, **k: True)
+    monkeypatch.setattr(telegram_chat, "answer_telegram_callback", lambda *a, **k: True)
+    monkeypatch.setattr(
+        telegram_chat,
+        "send_telegram_interactive_msg",
+        lambda tok, cid, text, reply_markup=None: sent_msgs.append({"text": text, "kb": reply_markup}),
+    )
+
+    received_prompts = []
+
+    def fake_gemini(friendly_name, user_message, history, live_context, media_part=None):
+        received_prompts.append(user_message)
+        return {
+            "thinking": "SECRET_INTERNAL_REASONING_SHOULD_NOT_LEAK",
+            "reply": "Phân tích sâu 360°: Tuần này bạn chi 600k uống bia, cần chạy thêm 3 ca/tuần để kịp Hũ Tết.",
+            "follow_up_prompts": ["Soi top khoản chi tháng này", "Xếp lịch chạy bù tuần này"],
+            "actions": [],
+        }
+
+    monkeypatch.setattr(ai_svc, "call_gemini_telegram_agent", fake_gemini)
+
+    # 1. Trigger /phantich
+    db1 = SessionLocal()
+    try:
+        telegram_chat.process_telegram_update_payload(
+            {"update_id": 991001, "message": {"chat": {"id": int(chat_id)}, "text": "/phantich"}},
+            db1,
+        )
+    finally:
+        db1.close()
+    assert len(sent_msgs) == 1
+    assert "SECRET_INTERNAL_REASONING_SHOULD_NOT_LEAK" not in sent_msgs[0]["text"]
+    assert "Phân tích sâu 360°" in sent_msgs[0]["text"]
+    kb0 = sent_msgs[0]["kb"]["inline_keyboard"]
+    assert len(kb0) == 2
+    cb_data = kb0[0][0]["callback_data"]
+    assert cb_data.startswith("ai_ask_") and cb_data.endswith("_0")
+
+    # 2. Tap smart follow-up button ai_ask_<msg_id>_0
+    db2 = SessionLocal()
+    try:
+        telegram_chat.process_telegram_update_payload(
+            {
+                "update_id": 991002,
+                "callback_query": {
+                    "id": "cq_ask_1",
+                    "data": cb_data,
+                    "message": {"message_id": 555, "chat": {"id": int(chat_id)}, "text": "prev"},
+                },
+            },
+            db2,
+        )
+    finally:
+        db2.close()
+    assert len(sent_msgs) == 2
+    assert any("Soi top khoản chi tháng này" in p for p in received_prompts)
+
+
 
 
 

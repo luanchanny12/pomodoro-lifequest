@@ -809,6 +809,96 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                         db.rollback()
                         details.append(f"Lỗi nhắc trước giờ học (Chat ID {chat_id[:4]}***): {str(e)}")
 
+        # 7. Weekly Deep Review (Tối Chủ Nhật 20:30 GMT+7 — chống gửi trùng theo tuần ISO qua TelegramChatMessage)
+        if setting.user_id and now_vn.weekday() == 6 and (now_vn.hour > 20 or (now_vn.hour == 20 and now_vn.minute >= 30)):
+            from app.models import TelegramChatMessage
+
+            iso_yr, iso_wk, _ = today_vn.isocalendar()
+            week_marker = f"{iso_yr}-W{iso_wk:02d}"
+            already_weekly = (
+                db.query(TelegramChatMessage)
+                .filter(
+                    TelegramChatMessage.user_id == setting.user_id,
+                    TelegramChatMessage.role == "weekly_review_marker",
+                    TelegramChatMessage.content == week_marker,
+                )
+                .first()
+            )
+            if not already_weekly:
+                try:
+                    from app.models import JarTransaction
+                    from app.routers.focus.finance_jars import compute_cumulative_finance_summary
+
+                    cum_w = compute_cumulative_finance_summary(db, setting.user_id, ref_date=today_vn)
+                    week_start_dt = datetime.datetime.combine(today_vn - datetime.timedelta(days=6), datetime.time.min)
+                    prev_week_start_d = today_vn - datetime.timedelta(days=13)
+                    week_txs = (
+                        db.query(JarTransaction)
+                        .filter(
+                            JarTransaction.user_id == setting.user_id,
+                            JarTransaction.transaction_time >= week_start_dt,
+                        )
+                        .all()
+                    )
+                    wk_inc = round(
+                        sum(float(t.amount or 0) for t in week_txs if float(t.amount or 0) > 0 and t.transaction_type in ("INCOME", "INCOME_GIG")),
+                        0,
+                    )
+                    wk_exp_rows = [t for t in week_txs if float(t.amount or 0) < 0 and t.transaction_type == "EXPENSE"]
+                    wk_exp = round(sum(abs(float(t.amount or 0)) for t in wk_exp_rows), 0)
+                    top_exp_row = max(wk_exp_rows, key=lambda t: abs(float(t.amount or 0)), default=None)
+
+                    sessions_14d = (
+                        db.query(StudySessionLog)
+                        .filter(
+                            StudySessionLog.user_id == setting.user_id,
+                            StudySessionLog.session_date >= prev_week_start_d,
+                        )
+                        .all()
+                    )
+                    w_start_d = today_vn - datetime.timedelta(days=6)
+                    wk_hrs = round(sum(float(s.duration_hours or 0) for s in sessions_14d if s.session_date >= w_start_d), 1)
+                    prev_hrs = round(sum(float(s.duration_hours or 0) for s in sessions_14d if s.session_date < w_start_d), 1)
+                    h_diff = round(wk_hrs - prev_hrs, 1)
+                    h_trend = f"tăng +{h_diff}h" if h_diff > 0 else (f"giảm {h_diff}h" if h_diff < 0 else "ngang tuần trước")
+
+                    top_exp_line = (
+                        f"\n• 🔎 <b>Khoản chi lớn nhất tuần:</b> <code>{int(abs(float(top_exp_row.amount or 0))):,}đ</code> ({top_exp_row.description or top_exp_row.category})"
+                        if top_exp_row
+                        else ""
+                    )
+                    weekly_msg = (
+                        f"📊 <b>[TỔNG KẾT CHIẾN LƯỢC TUẦN {week_marker}]</b>\n"
+                        f"Chào <b>{display_name}</b>, cùng nhìn lại 7 ngày vừa qua trước khi bước vào tuần mới nhé:\n\n"
+                        f"💸 <b>Tài chính tuần qua &amp; Hũ Tết:</b>\n"
+                        f"• 🟢 <b>Kiếm thêm tuần này:</b> <code>+{int(wk_inc):,}đ</code>\n"
+                        f"• 🧾 <b>Đã chi tuần này:</b> <code>{int(wk_exp):,}đ</code> (Tháng {today_vn.month}: <code>{int(cum_w['month_expense_total']):,}đ</code>){top_exp_line}\n"
+                        f"• 🧧 <b>{cum_w['tet_jar_name']}:</b> <code>{int(cum_w['tet_jar_earned_total']):,}đ</code> / {int(cum_w['tet_jar_target_amount']):,}đ (Còn lại Kiếm − Chi: <code>{int(cum_w['net_remaining_vs_tet']):,}đ</code>)\n\n"
+                        f"📚 <b>Nhịp độ học tập:</b>\n"
+                        f"• ⏱️ <b>Tuần này:</b> <code>{wk_hrs}h</code> ({h_trend} — tuần trước <code>{prev_hrs}h</code>)\n\n"
+                        f"💡 <i>Bấm nút bên dưới để AI soi sâu &amp; lên chiến lược cụ thể cho tuần mới nhé!</i>"
+                    )
+                    weekly_kb = {
+                        "inline_keyboard": [
+                            [{"text": "🧠 Hỏi AI lập chiến lược tuần tới", "callback_data": "ai_deep_review"}]
+                        ]
+                    }
+                    send_telegram_msg(bot_token, chat_id, weekly_msg, reply_markup=weekly_kb)
+                    db.add(
+                        TelegramChatMessage(
+                            user_id=setting.user_id,
+                            chat_id=chat_id,
+                            role="weekly_review_marker",
+                            content=week_marker,
+                        )
+                    )
+                    db.commit()
+                    sent_any = True
+                    details.append(f"Đã gửi Weekly Deep Review ({week_marker}) tới Chat ID {chat_id[:4]}***")
+                except Exception as e:
+                    db.rollback()
+                    details.append(f"Lỗi gửi Weekly Deep Review (Chat ID {chat_id[:4]}***): {str(e)}")
+
     return {
         "status": "success",
         "current_time_vn": current_time_str,

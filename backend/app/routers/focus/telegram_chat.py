@@ -45,7 +45,7 @@ MAIN_REPLY_KEYBOARD: Dict[str, Any] = {
         [{"text": "📅 Lịch hôm nay"}, {"text": "💸 Thu chi hôm nay"}],
         [{"text": "📌 Phí cố định"}, {"text": "🏺 Hũ tài chính"}],
         [{"text": "⏱️ Bấm giờ Pomo"}, {"text": "🛵 Ca chạy mục tiêu"}],
-        [{"text": "✅ Việc cần làm"}, {"text": "🌙 Chốt ngày"}, {"text": "🧠 Trí nhớ AI"}],
+        [{"text": "🧠 Phân tích sâu"}, {"text": "✅ Việc cần làm"}, {"text": "🌙 Chốt ngày"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -61,6 +61,7 @@ BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
     {"command": "phicodinh", "description": "📌 Giữ tiền & quản lý Phí cố định hằng tháng (AI, 4G...)"},
     {"command": "hu", "description": "🏺 Xem các Hũ tiết kiệm & Mục tiêu con"},
     {"command": "cachay", "description": "🛵 Xem lịch các ca chạy / ca làm mục tiêu"},
+    {"command": "phantich", "description": "🧠 Phân tích sâu 360° tài chính, Hũ Tết & nhịp học"},
     {"command": "chotngay", "description": "🌙 Tổng kết chốt ngày & dời việc chưa xong sang mai"},
     {"command": "nho", "description": "🧠 Xem & quản lý các thói quen AI đang ghi nhớ về bạn"},
     {"command": "apikey", "description": "🔑 Xem & thêm API Key Gemini xoay vòng không giới hạn"},
@@ -822,6 +823,62 @@ def process_telegram_update_payload(
                 )
                 return {"ok": True}
 
+        # Nút đào sâu hội thoại theo ngữ cảnh: ai_ask_<msg_id>_<idx> hoặc ai_deep_review
+        if data == "ai_deep_review":
+            from app.services.telegram_ai_service import handle_natural_telegram_conversation
+
+            answer_telegram_callback(token, cq_id, "🧠 Đang soi dữ liệu 360° cho bạn...")
+            send_telegram_chat_action(token, chat_id, "typing")
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            deep_prompt = (
+                "Hãy phân tích sâu 360 độ giúp tui (chế độ Deep Coaching Mode) dựa trên 100% số liệu thật trong hồ sơ: "
+                "1) Tài chính 30 ngày & Đường băng Hũ Tết (đang tiêu nhiều nhất vào đâu, còn thiếu bao nhiêu, cần chạy mấy ca/tuần); "
+                "2) Nhịp học 14 ngày & việc Ô 1 tồn đọng; "
+                "3) Đề xuất 2-3 nước đi cụ thể bám đúng buổi trống lịch 48 giờ tới + 1 câu hỏi ngược."
+            )
+            ai_res = handle_natural_telegram_conversation(db=db, user=user_obj, chat_id=chat_id, user_text=deep_prompt)
+            chunks = (ai_res or {}).get("html_chunks") or []
+            markup = (ai_res or {}).get("reply_markup")
+            for idx_c, chunk in enumerate(chunks):
+                kb_c = markup if idx_c == len(chunks) - 1 else None
+                send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=kb_c)
+            return {"ok": True}
+
+        ask_match = re.match(r"^ai_ask_(\d+)_(\d+)$", data)
+        if ask_match:
+            from app.services.telegram_ai_service import handle_natural_telegram_conversation
+
+            src_msg_id = int(ask_match.group(1))
+            fp_idx = int(ask_match.group(2))
+            src_row = db.query(TelegramChatMessage).filter(TelegramChatMessage.id == src_msg_id).first()
+            if not src_row or not src_row.action_meta:
+                answer_telegram_callback(token, cq_id, "Gợi ý này đã cũ rồi, bạn cứ nhắn trực tiếp nhé!")
+                return {"ok": True}
+            try:
+                src_meta = json.loads(src_row.action_meta)
+            except Exception:
+                src_meta = {}
+            fups = src_meta.get("follow_ups") or []
+            if fp_idx < 0 or fp_idx >= len(fups):
+                answer_telegram_callback(token, cq_id, "Không tìm thấy nội dung gợi ý!")
+                return {"ok": True}
+            chosen_prompt = str(fups[fp_idx]).strip()
+            answer_telegram_callback(token, cq_id, f"💬 {chosen_prompt[:45]}")
+            send_telegram_chat_action(token, chat_id, "typing")
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            ai_res = handle_natural_telegram_conversation(
+                db=db,
+                user=user_obj,
+                chat_id=chat_id,
+                user_text=f"{chosen_prompt} (hãy phân tích sâu dựa trên số liệu thật của tui nhé)",
+            )
+            chunks = (ai_res or {}).get("html_chunks") or []
+            markup = (ai_res or {}).get("reply_markup")
+            for idx_c, chunk in enumerate(chunks):
+                kb_c = markup if idx_c == len(chunks) - 1 else None
+                send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=kb_c)
+            return {"ok": True}
+
         # Nút Điểm danh đi học: attend_yes_<schedule_id>_<YYYY-MM-DD>, attend_off_..., attend_undo_...
         attend_match = re.match(r"^attend_(yes|off|undo)_(\d+)_(\d{4}-\d{2}-\d{2})$", data)
         if attend_match:
@@ -1184,6 +1241,25 @@ def process_telegram_update_payload(
 
         if text_lower in ["/phicodinh", "phí cố định", "phi co dinh", "📌 phí cố định"]:
             _dispatch_quick_view_command(db, token, chat_id, user_id, "phicodinh")
+            return {"ok": True}
+
+        if text_lower in ["/phantich", "phân tích sâu", "phan tich sau", "🧠 phân tích sâu"]:
+            from app.services.telegram_ai_service import handle_natural_telegram_conversation
+
+            send_telegram_chat_action(token, chat_id, "typing")
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            deep_prompt = (
+                "Hãy thực hiện PHÂN TÍCH SÂU 360° (Deep Coaching Mode) cho tui dựa trên 100% số liệu thật trong hồ sơ: "
+                "1) Tài chính 30 ngày & Đường băng Hũ Tết (chỉ mặt khoản chi lớn nhất, tổng đã chi vs đã kiếm, còn thiếu bao nhiêu & cần chạy mấy ca/tuần); "
+                "2) Nhịp học 14 ngày (tăng hay giảm), mục tiêu sắp hạn & việc Ô 1 tồn đọng; "
+                "3) Đề xuất 2 phương án hành động cụ thể bám đúng buổi trống lịch 48h tới + 1 câu hỏi ngược sắc bén."
+            )
+            ai_res = handle_natural_telegram_conversation(db=db, user=user_obj, chat_id=chat_id, user_text=deep_prompt)
+            chunks = (ai_res or {}).get("html_chunks") or []
+            markup = (ai_res or {}).get("reply_markup")
+            for idx_c, chunk in enumerate(chunks):
+                kb_c = markup if idx_c == len(chunks) - 1 else None
+                send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=kb_c)
             return {"ok": True}
 
         if text_lower in ["/chotngay", "chốt ngày", "chot ngay", "🌙 chốt ngày"]:

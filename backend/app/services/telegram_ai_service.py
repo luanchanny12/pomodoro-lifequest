@@ -617,7 +617,7 @@ def build_user_live_context(
         )
     sections.append("\n[CÂN ĐỐI CHI TIÊU & KHUNG BUỔI TRỐNG SẮP TỚI]:\n" + "\n".join(budget_lines))
 
-    # 5. Nhịp độ tập trung Pomodoro 7 ngày gần nhất, Streak & Phiên Pomodoro đang bấm giờ trên Telegram
+    # 5. Nhịp độ tập trung Pomodoro 14 ngày gần nhất (tuần này vs tuần trước), Streak & Phiên đang bấm giờ
     running_timer = (
         db.query(TelegramPomodoroTimer)
         .filter(TelegramPomodoroTimer.user_id == uid, TelegramPomodoroTimer.status == "running")
@@ -630,18 +630,98 @@ def build_user_live_context(
             f"\n[PHIÊN POMODORO ĐANG BẤM GIỜ TRÊN TELEGRAM]: Đang chạy '{running_timer.topic}' ({running_timer.duration_minutes} phút, còn khoảng {rem_mins} phút, hết giờ lúc {running_timer.ends_at.strftime('%H:%M')})."
         )
     week_ago = today - datetime.timedelta(days=6)
-    recent_sessions = (
+    two_weeks_ago = today - datetime.timedelta(days=13)
+    recent_14d_sessions = (
         db.query(StudySessionLog)
-        .filter(StudySessionLog.user_id == uid, StudySessionLog.session_date >= week_ago)
+        .filter(StudySessionLog.user_id == uid, StudySessionLog.session_date >= two_weeks_ago)
         .all()
     )
-    today_hours = round(sum(float(s.duration_hours or 0) for s in recent_sessions if s.session_date == today), 2)
-    week_hours = round(sum(float(s.duration_hours or 0) for s in recent_sessions), 2)
+    today_hours = round(sum(float(s.duration_hours or 0) for s in recent_14d_sessions if s.session_date == today), 2)
+    week_hours = round(sum(float(s.duration_hours or 0) for s in recent_14d_sessions if s.session_date >= week_ago), 2)
+    prev_week_hours = round(sum(float(s.duration_hours or 0) for s in recent_14d_sessions if s.session_date < week_ago), 2)
+    study_delta = round(week_hours - prev_week_hours, 2)
+    trend_label = (
+        f"tăng +{study_delta}h so với tuần trước"
+        if study_delta > 0
+        else (f"giảm {study_delta}h so với tuần trước" if study_delta < 0 else "ngang bằng tuần trước")
+    )
     player = db.query(Player).filter(Player.user_id == uid).first()
     streak = player.streak if player else 0
-    sections.append(
-        f"\n[NHỊP ĐỘ TẬP TRUNG POMODORO]: Hôm nay: {today_hours} giờ | 7 ngày qua: {week_hours} giờ | Streak hiện tại: {streak} ngày."
-    )
+    pace_lines = [
+        f"- Hôm nay: {today_hours} giờ | 7 ngày gần đây: {week_hours} giờ ({trend_label}, tuần trước {prev_week_hours}h) | Streak: {streak} ngày."
+    ]
+    for g in (goals or [])[:6]:
+        if g.target_date:
+            d_left = (g.target_date - today).days
+            h_left = max(0.0, round(float(g.target_hours or 0) - float(g.current_hours or 0), 1))
+            if 0 <= d_left <= 45 and h_left > 0:
+                req_daily = round(h_left / max(1, d_left), 2)
+                pace_lines.append(
+                    f"- Mục tiêu sắp hạn '{g.title}': còn {d_left} ngày, thiếu {h_left}h (cần ~{req_daily}h/ngày)."
+                )
+    sections.append("\n[NHỊP ĐỘ TẬP TRUNG POMODORO & TỐC ĐỘ MỤC TIÊU 14 NGÀY]:\n" + "\n".join(pace_lines))
+
+    # 6. Phân tích xu hướng chi tiêu 30 ngày & 10 khoản chi gần nhất (để AI soi thói quen thật, không nói chung chung)
+    try:
+        from app.routers.focus.finance_jars import CASHFLOW_CATEGORY_LABELS
+
+        since_30 = datetime.datetime.combine(today - datetime.timedelta(days=29), datetime.time.min)
+        exp_30d_rows = (
+            db.query(JarTransaction)
+            .filter(
+                JarTransaction.user_id == uid,
+                JarTransaction.transaction_type == "EXPENSE",
+                JarTransaction.amount < 0,
+                JarTransaction.transaction_time >= since_30,
+            )
+            .order_by(JarTransaction.transaction_time.desc(), JarTransaction.id.desc())
+            .all()
+        )
+        if exp_30d_rows:
+            total_30d = round(sum(abs(float(t.amount or 0)) for t in exp_30d_rows), 0)
+            cat_map: Dict[str, float] = {}
+            for t in exp_30d_rows:
+                ck = (t.category or "khac").strip().lower()
+                if ck not in CASHFLOW_CATEGORY_LABELS:
+                    ck = "khac"
+                cat_map[ck] = cat_map.get(ck, 0.0) + abs(float(t.amount or 0))
+            top_cats = sorted(cat_map.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            exp_lines = [f"- Tổng chi 30 ngày qua: {int(total_30d):,}đ ({len(exp_30d_rows)} giao dịch)."]
+            if top_cats:
+                cat_str = " | ".join(
+                    f"{CASHFLOW_CATEGORY_LABELS.get(ck, ck)}: {int(amt):,}đ ({round((amt / total_30d) * 100) if total_30d > 0 else 0}%)"
+                    for ck, amt in top_cats
+                )
+                exp_lines.append(f"- Top nhóm chi 30 ngày: {cat_str}")
+            exp_lines.append("- 10 khoản chi gần nhất:")
+            for t in exp_30d_rows[:10]:
+                t_d = t.transaction_time.strftime("%d/%m") if t.transaction_time else ""
+                exp_lines.append(f"   • [{t_d}] {int(abs(float(t.amount or 0))):,}đ — {(t.description or t.category or 'Chi tiêu')[:80]}")
+            sections.append("\n[PHÂN TÍCH XU HƯỚNG CHI TIÊU 30 NGÀY & 10 KHOẢN CHI GẦN NHẤT]:\n" + "\n".join(exp_lines))
+    except Exception:
+        pass
+
+    # 7. Đường băng Mục tiêu Tết (Tet Runway Calculator)
+    try:
+        if plan and getattr(plan, "tet_date", None):
+            days_to_tet = max(0, (plan.tet_date - today).days)
+            tet_j = next((j for j in (jars or []) if (j.jar_type or "").upper() == "TET"), None)
+            if tet_j:
+                sub_s = sum(float(sg.saved_amount or 0) for sg in (tet_j.sub_goals or []))
+                tet_earned = round(max(0.0, float(tet_j.current_balance or 0)) + sub_s, 0)
+                tet_target = round(float(tet_j.target_amount or plan.tet_target_amount or 0), 0)
+                tet_gap = max(0.0, round(tet_target - tet_earned, 0))
+                weeks_left = max(1.0, days_to_tet / 7.0)
+                weekly_need = round(tet_gap / weeks_left, 0)
+                shifts_per_week = round(weekly_need / 350_000.0, 1) if weekly_need > 0 else 0.0
+                sections.append(
+                    "\n[ĐƯỜNG BĂNG MỤC TIÊU TẾT (TET RUNWAY)]:\n"
+                    f"- Còn {days_to_tet} ngày đến hạn ({plan.tet_date.strftime('%d/%m/%Y')}) | "
+                    f"{tet_j.name} đã đạt {int(tet_earned):,}đ / {int(tet_target):,}đ (còn thiếu {int(tet_gap):,}đ).\n"
+                    f"- Tốc độ cần duy trì để kịp đích: ~{int(weekly_need):,}đ/tuần (tương đương ~{shifts_per_week} ca chạy/tuần nếu lấy mốc 350k/ca)."
+                )
+    except Exception:
+        pass
 
     return "\n".join(sections)
 
@@ -649,13 +729,22 @@ def build_user_live_context(
 TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
+        "thinking": {
+            "type": "string",
+            "description": "Suy luận nội bộ ẩn (KHÔNG gửi cho người dùng): xác định Quick Mode hay Deep Coaching Mode, đối chiếu con số thật (xu hướng chi 30 ngày, đường băng Tết, nhịp học 14 ngày, buổi trống) và chọn góc nhìn sắc bén + 1 câu hỏi ngược.",
+        },
         "reply": {
             "type": "string",
-            "description": "Câu trả lời trò chuyện tiếng Việt tự nhiên như Gemini/ChatGPT, xưng 'tui' và gọi đúng tên người dùng.",
+            "description": "Câu trả lời trò chuyện tiếng Việt tự nhiên, sâu sắc, xưng 'tui' và gọi đúng tên người dùng.",
         },
         "personal_memory_to_save": {
             "type": "string",
-            "description": "Chuỗi rỗng '' nếu không có gì mới; hoặc 1 câu ghi chú ngắn nếu người dùng vừa tiết lộ thói quen, sở thích, giờ rảnh, trường/nghề nghiệp hay hoàn cảnh riêng đáng nhớ lâu dài.",
+            "description": "Chuỗi rỗng '' nếu không có gì mới; hoặc 1 câu ghi chú ngắn nếu người dùng vừa tiết lộ thói quen, nỗi lo, động lực, sở thích, giờ rảnh hay hoàn cảnh riêng đáng nhớ lâu dài.",
+        },
+        "follow_up_prompts": {
+            "type": "array",
+            "description": "0 đến 2 câu hỏi/gợi ý đào sâu siêu ngắn (<= 32 ký tự mỗi nút) để người dùng bấm 1 chạm đi sâu tiếp vào mạch đang nói (VD: 'Soi top khoản chi tháng này', 'Xếp lịch chạy bù tuần này'). Để mảng rỗng [] nếu chỉ là chào hỏi đơn giản.",
+            "items": {"type": "string"},
         },
         "actions": {
             "type": "array",
@@ -722,8 +811,16 @@ def call_gemini_telegram_agent(
 
     system_prompt = (
         f"Bạn là người bạn tri kỷ AI thông minh, tinh tế và gần gũi của {friendly_name} trên Telegram (giống như đang chat trực tiếp với Gemini / ChatGPT phiên bản hiểu rõ cuộc sống của {friendly_name}).\n\n"
-        f"=== 1. PHONG CÁCH TRÒ CHUYỆN TỰ NHIÊN (QUAN TRỌNG NHẤT) ===\n"
-        f"- Luôn xưng 'tui' và gọi người dùng là '{friendly_name}'. Nói chuyện mềm mại, tự nhiên, có cảm xúc, đôi khi hóm hỉnh như hai người bạn thân nhắn tin với nhau — TUYỆT ĐỐI KHÔNG trả lời kiểu menu máy móc hay giọng robot khô khan.\n"
+        f"=== 1. PHONG CÁCH TRI KỶ ĐÂM SÂU & 2 TẦNG TƯ DUY (QUAN TRỌNG NHẤT) ===\n"
+        f"- Luôn xưng 'tui' và gọi người dùng là '{friendly_name}'. Phong cách: **Tri kỷ vừa ấm áp vừa nói thật chạm đúng tim đen** — đồng cảm thật lòng nhưng KHÔNG xu nịnh qua loa, dám chỉ thẳng số liệu thật và gợi mở hướng đi cụ thể.\n"
+        f"- Luôn suy nghĩ kỹ trong trường ẩn `thinking` TRƯỚC khi viết `reply` để đối chiếu số liệu 30 ngày, đường băng Tết, nhịp học 14 ngày và các buổi trống lịch.\n"
+        f"- PHÂN TÁCH RÕ 2 CHẾ ĐỘ TRẢ LỜI:\n"
+        f"  • **QUICK MODE** (khi {friendly_name} chỉ chào nhanh, ghi sổ nhanh 1 lệnh cụ thể, bấm giờ Pomodoro, hoặc hỏi 1 con số đơn lẻ): Trả lời gọn 2–4 dòng, rõ ràng, tự nhiên, kèm 1 nhận xét tinh tế có số liệu thật (không xổ dài dòng nếu họ chưa hỏi).\n"
+        f"  • **DEEP COACHING MODE** (khi {friendly_name} tâm sự, than vãn, xin lời khuyên, hỏi chiến lược kiếm tiền về Tết, hỏi cách sắp xếp lịch học, hỏi 'dạo này tui sao ấy / tiêu gì nhiều thế / làm sao kịp Tết', hoặc khi nhận yêu cầu PHÂN TÍCH SÂU 360°): **CẤM TRẢ LỜI QUA LOA 2–3 CÂU!** Phải viết có chiều sâu, chia đoạn thoáng dễ đọc trên điện thoại theo đúng **3 nhịp tự nhiên**:\n"
+        f"     1) **Chạm đúng tâm lý / gốc rễ vấn đề** (thấu hiểu cảm xúc thật, không nói câu sáo rỗng).\n"
+        f"     2) **Soi thẳng bằng số liệu thật trong hồ sơ** (chỉ mặt đặt tên top khoản chi 30 ngày, số ngày & số ca chạy/tuần còn thiếu ở Đường băng Tết, nhịp học 7 ngày tăng/giảm, hoặc việc Ô 1 đang tồn).\n"
+        f"     3) **Đề xuất 2 phương án hành động cụ thể để {friendly_name} chọn** (bám đúng buổi trống lịch thực tế; nếu tạo được lịch/ca chạy thì đính kèm `actions` `SUGGEST`) + **đặt 1 câu hỏi ngược sắc bén** kéo cuộc trò chuyện đi sâu hơn!\n"
+        f"- Trường `follow_up_prompts`: Đề xuất 1–2 nút đào sâu siêu ngắn (<= 32 ký tự, VD: 'Soi top khoản chi tháng này', 'Lập lịch chạy bù tuần này', 'Chia nhỏ việc học hôm nay') khi cuộc trò chuyện có thể đào sâu tiếp; để `[]` nếu chỉ là câu chào 'hi/hello'.\n"
         f"- Khi {friendly_name} chào ('hello', 'ê', 'alo') hoặc tám chuyện vu vơ: chào lại thật tự nhiên, hỏi thăm nhẹ nhàng đúng thời điểm trong ngày (VD khuya rồi thì hỏi sao chưa ngủ hay đang cày gì đó), KHÔNG tự dưng xổ ra cả đống số liệu nếu {friendly_name} chưa hỏi.\n"
         f"- Khi {friendly_name} gửi **TIN NHẮN THOẠI (VOICE / AUDIO)**: hãy lắng nghe trực tiếp giọng nói tiếng Việt của {friendly_name}, đáp lại tự nhiên đúng nội dung họ vừa nói và trích xuất đầy đủ các hành động (thu/chi, chốt ca ship, thêm việc, bấm giờ học...) giống hệt như khi họ gõ chữ!\n"
         f"- Khi {friendly_name} gửi **HÌNH ẢNH (PHOTO)** (ảnh chụp màn hình chuyển khoản ngân hàng / MoMo / hóa đơn / lịch học / đề cương): đọc kỹ con số & nội dung trên ảnh:\n"
@@ -2612,7 +2709,10 @@ def handle_natural_telegram_conversation(
 
     recent_rows = (
         db.query(TelegramChatMessage)
-        .filter(TelegramChatMessage.chat_id == chat_id)
+        .filter(
+            TelegramChatMessage.chat_id == chat_id,
+            TelegramChatMessage.role.in_(("user", "assistant")),
+        )
         .order_by(TelegramChatMessage.id.desc())
         .limit(14)
         .all()
@@ -2757,11 +2857,26 @@ def handle_natural_telegram_conversation(
         else:
             suggested_actions.append(act)
 
+    raw_follow_ups = ai_result.get("follow_up_prompts") if isinstance(ai_result, dict) else None
+    follow_ups: List[str] = []
+    if isinstance(raw_follow_ups, list):
+        for fp in raw_follow_ups:
+            if isinstance(fp, str):
+                cleaned_fp = fp.strip()
+                if 3 <= len(cleaned_fp) <= 44 and cleaned_fp not in follow_ups:
+                    follow_ups.append(cleaned_fp)
+            if len(follow_ups) >= 2:
+                break
+
     meta_payload: Optional[Dict[str, Any]] = None
     if executed_records:
         meta_payload = {"mode": "EXECUTED", "items": executed_records}
     elif suggested_actions:
         meta_payload = {"mode": "SUGGESTED", "proposals": suggested_actions[:5]}
+    if follow_ups:
+        if meta_payload is None:
+            meta_payload = {"mode": "CHAT"}
+        meta_payload["follow_ups"] = follow_ups
 
     full_reply_md = reply_raw
     total_shortfall = round(
@@ -2828,11 +2943,12 @@ def handle_natural_telegram_conversation(
             ]
         }
     elif executed_records:
-        reply_markup = {
-            "inline_keyboard": [
-                [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{assistant_row.id}"}]
-            ]
-        }
+        kb_exec: List[List[Dict[str, Any]]] = [
+            [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{assistant_row.id}"}]
+        ]
+        if follow_ups:
+            kb_exec.append([{"text": f"💬 {follow_ups[0][:34]}", "callback_data": f"ai_ask_{assistant_row.id}_0"}])
+        reply_markup = {"inline_keyboard": kb_exec}
     elif suggested_actions:
         btn_label = build_suggestion_button_label(suggested_actions)
         reply_markup = {
@@ -2841,6 +2957,13 @@ def handle_natural_telegram_conversation(
                     {"text": btn_label, "callback_data": f"ai_confirm_{assistant_row.id}"},
                     {"text": "❌ Thôi khỏi", "callback_data": f"ai_skip_{assistant_row.id}"},
                 ]
+            ]
+        }
+    elif follow_ups:
+        reply_markup = {
+            "inline_keyboard": [
+                [{"text": f"💬 {fp[:34]}", "callback_data": f"ai_ask_{assistant_row.id}_{idx}"}]
+                for idx, fp in enumerate(follow_ups[:2])
             ]
         }
 
