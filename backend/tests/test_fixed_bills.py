@@ -111,4 +111,5 @@ def test_cumulative_expense_never_negative_and_tet_comparison(tg_ai_user):
     assert cf["tet_jar_earned_total"] >= 1000000
     assert cf["month_expense_total"] == 170000
     assert cf["all_time_expense_total"] == 170000
+    assert cf["grand_total_combined"] == cf["tet_jar_earned_total"] + 170000
     assert cf["net_remaining_vs_tet"] == cf["tet_jar_earned_total"] - 170000

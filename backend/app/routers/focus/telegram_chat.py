@@ -1682,13 +1682,13 @@ def _dispatch_quick_view_command(
         from app.routers.focus.finance_jars import compute_cumulative_finance_summary
 
         cum = compute_cumulative_finance_summary(db, user_id, ref_date=today)
-        lines.append("\n📊 <b>ĐỐI CHIẾU KIẾM ĐƯỢC vs ĐÃ CHI (CỘNG DỒN KHÔNG ÂM):</b>")
-        lines.append(f"• 💰 <b>{cum['tet_jar_name']} đã kiếm:</b> <code>{int(cum['tet_jar_earned_total']):,}đ</code>")
+        lines.append("\n➕ <b>TỔNG HỢP CỘNG GỘP (HŨ TẾT + SỔ CHI TIÊU):</b>")
+        lines.append(f"• 🧧 <b>{cum['tet_jar_name']} (mục tiêu đã chi/xong):</b> <code>{int(cum['tet_jar_earned_total']):,}đ</code>")
         lines.append(
-            f"• 🧾 <b>Tổng đã chi:</b> Tháng {today.month}: <code>{int(cum['month_expense_total']):,}đ</code> "
+            f"• 🧾 <b>Sổ Chi Tiêu hằng ngày:</b> Tháng {today.month}: <code>{int(cum['month_expense_total']):,}đ</code> "
             f"| Toàn bộ: <code>{int(cum['all_time_expense_total']):,}đ</code>"
         )
-        lines.append(f"• ⚖️ <b>Còn lại (Kiếm − Chi):</b> <code>{int(cum['net_remaining_vs_tet']):,}đ</code>")
+        lines.append(f"• ➕ <b>TỔNG CỘNG TẤT CẢ:</b> <code>{int(cum['grand_total_combined']):,}đ</code>")
         if plan and plan.tet_date:
             days_left = max(0, (plan.tet_date - today).days)
             lines.append(f"\n⏳ <i>Còn {days_left} ngày đến hạn kế hoạch ({plan.tet_date.strftime('%d/%m/%Y')}).</i>")
@@ -1913,13 +1913,13 @@ def _dispatch_quick_view_command(
 
         cum = compute_cumulative_finance_summary(db, user_id, ref_date=today)
         lines = [
-            f"💸 <b>THU - CHI CỘNG DỒN & ĐỐI CHIẾU HŨ TẾT ({today.strftime('%d/%m/%Y')}):</b>\n",
+            f"💸 <b>TỔNG HỢP THU - CHI CỘNG GỘP ({today.strftime('%d/%m/%Y')}):</b>\n",
         ]
         lines.extend([
-            f"• 💰 <b>{cum['tet_jar_name']} đã kiếm:</b> <code>{int(cum['tet_jar_earned_total']):,}đ</code>",
-            f"• 🧾 <b>Tổng đã chi Tháng {today.month}:</b> <code>{int(cum['month_expense_total']):,}đ</code> (Hôm nay: <code>+{int(exp_total):,}đ</code>)",
-            f"• 📚 <b>Tổng đã chi Toàn bộ:</b> <code>{int(cum['all_time_expense_total']):,}đ</code>",
-            f"• 📊 <b>Còn lại (Kiếm − Chi):</b> <code>{int(cum['net_remaining_vs_tet']):,}đ</code>",
+            f"• 🧧 <b>{cum['tet_jar_name']} (đã chi/hoàn thành):</b> <code>{int(cum['tet_jar_earned_total']):,}đ</code>",
+            f"• 🧾 <b>Sổ Chi Tiêu Tháng {today.month}:</b> <code>{int(cum['month_expense_total']):,}đ</code> (Hôm nay: <code>+{int(exp_total):,}đ</code>)",
+            f"• 📚 <b>Sổ Chi Tiêu Toàn bộ:</b> <code>{int(cum['all_time_expense_total']):,}đ</code>",
+            f"• ➕ <b>TỔNG CỘNG (Hũ Tết + Sổ Chi):</b> <code>{int(cum['grand_total_combined']):,}đ</code>",
             f"• 🟢 <b>Kiếm thêm hôm nay:</b> <code>+{int(inc_total):,}đ</code>",
         ])
         if living_jar:

@@ -997,6 +997,7 @@ def compute_cumulative_finance_summary(
     all_time_expense = round(all_time_expense, 0)
     month_income = round(month_income, 0)
     total_earned_all_time = round(max(all_jars_earned, all_time_income_txs), 0)
+    grand_total_combined = round(tet_jar_earned + all_time_expense, 0)
     net_remaining_vs_tet = round(tet_jar_earned - all_time_expense, 0)
 
     return {
@@ -1007,6 +1008,7 @@ def compute_cumulative_finance_summary(
         "month_income_total": month_income,
         "month_expense_total": month_expense,
         "all_time_expense_total": all_time_expense,
+        "grand_total_combined": grand_total_combined,
         "net_remaining_vs_tet": net_remaining_vs_tet,
     }
 
@@ -1205,6 +1207,7 @@ def get_daily_cashflow(
         month_income_total=cum_summary["month_income_total"],
         month_expense_total=cum_summary["month_expense_total"],
         all_time_expense_total=cum_summary["all_time_expense_total"],
+        grand_total_combined=cum_summary["grand_total_combined"],
         net_remaining_vs_tet=cum_summary["net_remaining_vs_tet"],
         category_breakdown=breakdown,
         transactions=_format_tx_list(db, txs, balance_after_map=balance_after_map),
@@ -1844,9 +1847,10 @@ def log_fast_expense(
     if is_cumulative_only:
         advice = (
             f"🧾 Đã cộng +{expense_amount:,.0f}đ ({tx.description}) vào Sổ Chi Tiêu! "
-            f"Tổng đã chi tháng này: {cum_summary['month_expense_total']:,.0f}đ • "
-            f"Toàn bộ: {cum_summary['all_time_expense_total']:,.0f}đ "
-            f"(so với {cum_summary['tet_jar_name']}: {cum_summary['tet_jar_earned_total']:,.0f}đ)."
+            f"Tháng này: {cum_summary['month_expense_total']:,.0f}đ • "
+            f"Sổ Chi: {cum_summary['all_time_expense_total']:,.0f}đ + "
+            f"{cum_summary['tet_jar_name']}: {cum_summary['tet_jar_earned_total']:,.0f}đ = "
+            f"Tổng cộng: {cum_summary['grand_total_combined']:,.0f}đ."
         )
     else:
         advice = (

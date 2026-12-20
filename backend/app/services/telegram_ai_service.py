@@ -533,11 +533,11 @@ def build_user_live_context(
 
         cum_fin = compute_cumulative_finance_summary(db, uid, ref_date=today)
         sections.append(
-            "\n[ĐỐI CHIẾU KIẾM ĐƯỢC VS ĐÃ CHI TIÊU (CỘNG DỒN KHÔNG BAO GIỜ ÂM)]:\n"
-            f"- 💰 {cum_fin['tet_jar_name']} đã kiếm được: {int(cum_fin['tet_jar_earned_total']):,}đ / mục tiêu {int(cum_fin['tet_jar_target_amount']):,}đ\n"
-            f"- 🧾 Tổng đã chi Tháng này: {int(cum_fin['month_expense_total']):,}đ\n"
-            f"- 🧾 Tổng đã chi Toàn bộ: {int(cum_fin['all_time_expense_total']):,}đ\n"
-            f"- 📊 Còn giữ lại (Kiếm − Chi so với {cum_fin['tet_jar_name']}): {int(cum_fin['net_remaining_vs_tet']):,}đ"
+            "\n[TỔNG HỢP TIỀN ĐÃ CHI & MỤC TIÊU HŨ TẾT (CỘNG GỘP 5 + 3 = 8, KHÔNG TRỪ NGƯỢC)]:\n"
+            f"- 🧧 {cum_fin['tet_jar_name']} (mục tiêu đã chi/hoàn thành): {int(cum_fin['tet_jar_earned_total']):,}đ / mục tiêu {int(cum_fin['tet_jar_target_amount']):,}đ\n"
+            f"- 🧾 Sổ Chi Tiêu hằng ngày: Tháng này {int(cum_fin['month_expense_total']):,}đ | Toàn bộ {int(cum_fin['all_time_expense_total']):,}đ\n"
+            f"- ➕ TỔNG CỘNG ĐÃ CHI/XOAY XỞ ({cum_fin['tet_jar_name']} + Sổ Chi Tiêu): {int(cum_fin['grand_total_combined']):,}đ\n"
+            f"- LƯU Ý BẮT BUỘC: Khoản trong {cum_fin['tet_jar_name']} là tiền mục tiêu đã chi trả xong rồi, TUYỆT ĐỐI KHÔNG lấy {cum_fin['tet_jar_name']} trừ đi Sổ Chi Tiêu!"
         )
     except Exception:
         pass
@@ -874,7 +874,7 @@ def call_gemini_telegram_agent(
         f"  2) Lên lịch ca chạy cho ngày tới (VD: 'mai lên ca chạy 10h-14h kiếm 400k đóng quỹ bóng'): dùng `ADD_GIG_SHIFT`.\n"
         f"  3) Báo **Số tiền hiện có** thực tế đang cầm (VD: 'hiện có 770k', 'trong tài khoản còn 100k tiền mặt còn 18k', hoặc 'giờ không còn nghìn nào / hết sạch tiền rồi'): dùng `SET_JAR_BALANCE` (`amount: 770000` hoặc `118000` hoặc `0`, `target_jar: 'LIVING'`).\n"
         f"  4) Báo tiêu tiền MỚI (1 hoặc nhiều khoản MỚI trong tin nhắn hiện tại, VD: 'tiêu 100k uống nước 50k hộp cóc', 'đi uống bia hết 600k hãy cộng vào đi và mua cho mẹ phấn hết 250k'): tách đủ từng khoản `LOG_EXPENSE`.\n"
-        f"     • QUY TẮC CỘNG DỒN KHÔNG BAO GIỜ ÂM: Hệ thống hiện dùng mô hình **2 ĐỒNG HỒ CỘNG DỒN** (Tổng đã kiếm / Hũ Tết và Tổng đã chi tiêu Tháng này & Toàn bộ) nên TUYỆT ĐỐI KHÔNG nói 'ví đang âm / âm nặng / bị âm'! Thay vào đó, hãy báo rõ đã/sẽ **cộng tăng thêm** vào Sổ Chi Tiêu và đối chiếu nhẹ nhàng với số tiền đã kiếm ở Hũ Tết trong mục `[ĐỐI CHIẾU KIẾM ĐƯỢC VS ĐÃ CHI TIÊU]`!\n"
+        f"     • QUY TẮC CỘNG GỘP (5 + 3 = 8, KHÔNG BAO GIỜ ÂM VÀ KHÔNG TRỪ NGƯỢC): Hệ thống cộng dồn mọi khoản chi vào Sổ Chi Tiêu rồi **CỘNG GỘP** với tiền mục tiêu Hũ Tết đã chi/hoàn thành để ra **Tổng cộng tất cả** (`Hũ Tết + Sổ Chi Tiêu`). TUYỆT ĐỐI KHÔNG nói 'ví đang âm' và TUYỆT ĐỐI KHÔNG lấy Hũ Tết trừ Sổ Chi Tiêu!\n"
         f"  4b) Quản lý **Phí cố định hằng tháng** (VD: 135k Gói AI hạn mùng 1, 120k 4G hạn 15):\n"
         f"     • Thêm khoản cố định mới: dùng `ADD_FIXED_BILL` (`title`, `amount`, `due_day`).\n"
         f"     • Trích tiền từ Ví cất giữ riêng để tới hạn luôn có tiền đóng (VD: 'cất riêng 135k giữ tiền đóng AI kỳ 1/1'): dùng `RESERVE_FIXED_BILL` (`title`, `amount`). Khi {friendly_name} vừa kiếm được tiền chạy ship mà trong hồ sơ có khoản cố định sắp tới hạn còn `cần gom > 0đ`, hãy gợi ý trích cất giữ luôn!\n"
@@ -1858,9 +1858,10 @@ def execute_single_ai_action(
 
         cum_fin = compute_cumulative_finance_summary(db, uid, ref_date=vn_today())
         bal_note = (
-            f"Tổng đã chi T{vn_today().month}: {int(cum_fin['month_expense_total']):,}đ | "
-            f"Toàn bộ: {int(cum_fin['all_time_expense_total']):,}đ "
-            f"({cum_fin['tet_jar_name']}: {int(cum_fin['tet_jar_earned_total']):,}đ → còn {int(cum_fin['net_remaining_vs_tet']):,}đ)"
+            f"T{vn_today().month}: {int(cum_fin['month_expense_total']):,}đ | "
+            f"Sổ Chi: {int(cum_fin['all_time_expense_total']):,}đ + "
+            f"{cum_fin['tet_jar_name']}: {int(cum_fin['tet_jar_earned_total']):,}đ = "
+            f"Tổng cộng: {int(cum_fin['grand_total_combined']):,}đ"
         )
         return {
             "status": "EXECUTED",
@@ -2996,11 +2997,12 @@ def handle_natural_telegram_conversation(
                 cum_now = compute_cumulative_finance_summary(db, uid, ref_date=vn_today())
                 proj_month = int(round(cum_now["month_expense_total"] + sug_exp_total, 0))
                 proj_all = int(round(cum_now["all_time_expense_total"] + sug_exp_total, 0))
-                proj_net = int(round(cum_now["tet_jar_earned_total"] - proj_all, 0))
+                proj_grand = int(round(cum_now["tet_jar_earned_total"] + proj_all, 0))
                 full_reply_md += (
                     f"\n\n🧾 *Nếu chốt sẽ cộng thêm `+{int(sug_exp_total):,}đ` vào Sổ Chi Tiêu → "
-                    f"Tổng đã chi T{vn_today().month}: `{proj_month:,}đ` | Toàn bộ: `{proj_all:,}đ` "
-                    f"(Đối chiếu {cum_now['tet_jar_name']}: còn `{proj_net:,}đ`).*"
+                    f"T{vn_today().month}: `{proj_month:,}đ` | Sổ Chi: `{proj_all:,}đ` + "
+                    f"{cum_now['tet_jar_name']}: `{int(cum_now['tet_jar_earned_total']):,}đ` = "
+                    f"Tổng cộng: `{proj_grand:,}đ`.*"
                 )
             except Exception:
                 pass

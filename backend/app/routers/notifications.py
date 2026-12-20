@@ -915,7 +915,7 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                         f"💸 <b>Tài chính tuần qua &amp; Hũ Tết:</b>\n"
                         f"• 🟢 <b>Kiếm thêm tuần này:</b> <code>+{int(wk_inc):,}đ</code>\n"
                         f"• 🧾 <b>Đã chi tuần này:</b> <code>{int(wk_exp):,}đ</code> (Tháng {today_vn.month}: <code>{int(cum_w['month_expense_total']):,}đ</code>){top_exp_line}\n"
-                        f"• 🧧 <b>{cum_w['tet_jar_name']}:</b> <code>{int(cum_w['tet_jar_earned_total']):,}đ</code> / {int(cum_w['tet_jar_target_amount']):,}đ (Còn lại Kiếm − Chi: <code>{int(cum_w['net_remaining_vs_tet']):,}đ</code>)\n\n"
+                        f"• 🧧 <b>{cum_w['tet_jar_name']}:</b> <code>{int(cum_w['tet_jar_earned_total']):,}đ</code> / {int(cum_w['tet_jar_target_amount']):,}đ • ➕ <b>Tổng cộng (Hũ Tết + Sổ Chi):</b> <code>{int(cum_w['grand_total_combined']):,}đ</code>\n\n"
                         f"📚 <b>Nhịp độ học tập:</b>\n"
                         f"• ⏱️ <b>Tuần này:</b> <code>{wk_hrs}h</code> ({h_trend} — tuần trước <code>{prev_hrs}h</code>)\n\n"
                         f"💡 <i>Bấm nút bên dưới để AI soi sâu &amp; lên chiến lược cụ thể cho tuần mới nhé!</i>"

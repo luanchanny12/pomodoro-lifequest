@@ -1436,6 +1436,7 @@ class DailyCashflowResponse(BaseModel):
     month_income_total: float = 0.0
     month_expense_total: float = 0.0
     all_time_expense_total: float = 0.0
+    grand_total_combined: float = 0.0
     net_remaining_vs_tet: float = 0.0
     category_breakdown: List[CashflowCategoryStat] = []
     transactions: List[JarTransactionResponse] = []

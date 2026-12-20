@@ -67,7 +67,7 @@ export const FinancialJarsCard: React.FC<Props> = ({
   const [cashflowSummary, setCashflowSummary] = useState<{
     monthExpense: number
     allTimeExpense: number
-    netRemainingVsTet: number | null
+    grandTotalCombined: number | null
   } | null>(null)
   const [schoolSchedules, setSchoolSchedules] = useState<SchoolScheduleItem[]>([])
   const [isLoading, setIsLoading] = useState(true)
@@ -155,7 +155,7 @@ export const FinancialJarsCard: React.FC<Props> = ({
         setCashflowSummary({
           monthExpense: cfData.month_expense_total ?? 0,
           allTimeExpense: cfData.all_time_expense_total ?? 0,
-          netRemainingVsTet: cfData.net_remaining_vs_tet ?? null,
+          grandTotalCombined: cfData.grand_total_combined ?? null,
         })
       }
 
@@ -876,12 +876,12 @@ export const FinancialJarsCard: React.FC<Props> = ({
                         .reduce((s, t) => s + Math.abs(t.amount), 0)
                       const monthExp = cashflowSummary?.monthExpense ?? fallbackMonthExp
                       const allExp = cashflowSummary?.allTimeExpense ?? fallbackAllExp
-                      const netLeft = cashflowSummary?.netRemainingVsTet ?? Math.round(achieved - allExp)
+                      const grandTotal = cashflowSummary?.grandTotalCombined ?? Math.round(achieved + allExp)
                       return (
                         <div className="mt-2.5 p-2.5 rounded-lg bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200/70 dark:border-rose-900/50 space-y-1">
                           <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
                             <span className="font-bold text-rose-700 dark:text-rose-300">
-                              🧾 Đã chi T{currentYm.slice(5, 7)}: <span className="font-mono">{monthExp.toLocaleString('vi-VN')}đ</span>
+                              🧾 Sổ chi T{currentYm.slice(5, 7)}: <span className="font-mono">{monthExp.toLocaleString('vi-VN')}đ</span>
                             </span>
                             <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
                               Toàn bộ: <span className="font-mono">{allExp.toLocaleString('vi-VN')}đ</span>
@@ -889,7 +889,7 @@ export const FinancialJarsCard: React.FC<Props> = ({
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
                             <span className="font-bold text-indigo-700 dark:text-indigo-300">
-                              ⚖️ Còn lại (Kiếm − Chi): <span className="font-mono">{netLeft.toLocaleString('vi-VN')}đ</span>
+                              ➕ Tổng cộng (Hũ Tết + Sổ Chi): <span className="font-mono">{grandTotal.toLocaleString('vi-VN')}đ</span>
                             </span>
                             <button
                               type="button"

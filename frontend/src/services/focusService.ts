@@ -425,6 +425,7 @@ export interface DailyCashflowResponse {
   month_income_total?: number
   month_expense_total?: number
   all_time_expense_total?: number
+  grand_total_combined?: number
   net_remaining_vs_tet?: number
   category_breakdown?: CashflowCategoryStat[]
   transactions: JarTransaction[]

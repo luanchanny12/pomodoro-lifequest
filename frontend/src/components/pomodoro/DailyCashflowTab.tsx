@@ -260,8 +260,8 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
     (externalTxs || [])
       .filter((t) => t.amount < 0 && t.transaction_type === 'EXPENSE')
       .reduce((s, t) => s + Math.abs(t.amount), 0)
-  const netRemainingVsTet =
-    cashflow?.net_remaining_vs_tet ?? Math.round(tetJarEarnedTotal - allTimeExpenseTotal)
+  const grandTotalCombined =
+    cashflow?.grand_total_combined ?? Math.round(tetJarEarnedTotal + allTimeExpenseTotal)
   const expenseShortfall =
     entryMode === 'expense' && Number.isFinite(parsedEntryAmount) && parsedEntryAmount > Math.max(0, livingBalance)
       ? Math.round(parsedEntryAmount - Math.max(0, livingBalance))
@@ -596,22 +596,22 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
 
   const content = (
     <div className="space-y-4 text-slate-900 dark:text-slate-100">
-      {/* ── KHỐI 0: ĐỐI CHIẾU 2 ĐỒNG HỒ CỘNG DỒN (KHÔNG BAO GIỜ ÂM) GẮN CẠNH HŨ TẾT ── */}
+      {/* ── KHỐI 0: TỔNG HỢP CỘNG GỘP (5 + 3 = 8, KHÔNG TRỪ NGƯỢC) ── */}
       <div className="rounded-2xl border border-amber-200/80 dark:border-amber-800/60 bg-gradient-to-br from-amber-50/80 via-white to-rose-50/50 dark:from-slate-900 dark:via-slate-900 dark:to-amber-950/20 p-4 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-extrabold uppercase tracking-wider text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
-            📊 Đối Chiếu Kiếm Được vs Đã Chi Tiêu (Cộng Dồn — Không Âm)
+            ➕ Tổng Hợp Cộng Gộp (Hũ Tết + Sổ Chi Tiêu)
           </span>
           <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Mỗi khoản chi được cộng tăng lên kèm chi tiết, không làm âm ví
+            Cộng gộp mọi khoản đã chi trả, không lấy tiền nọ trừ tiền kia
           </span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-          {/* Đồng hồ 1: Đã kiếm được (Hũ Tết) */}
+          {/* Đồng hồ 1: Mục tiêu Hũ Tết (đã chi/hoàn thành) */}
           <div className="p-3 rounded-xl bg-emerald-50/90 dark:bg-emerald-950/35 border border-emerald-200/80 dark:border-emerald-800/60">
             <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-between">
-              <span>💰 Đã kiếm ({tetJarName})</span>
+              <span>🧧 {tetJarName} (đã chi/xong)</span>
               <TrendingUp className="w-3.5 h-3.5" />
             </div>
             <div className="text-lg sm:text-xl font-black font-mono text-emerald-700 dark:text-emerald-300 mt-1">
@@ -624,37 +624,31 @@ export const DailyCashflowTab: React.FC<DailyCashflowTabProps> = ({
             )}
           </div>
 
-          {/* Đồng hồ 2: Tổng đã chi tiêu (Tháng này + Toàn bộ) */}
+          {/* Đồng hồ 2: + Sổ Chi Tiêu hằng ngày (Tháng này + Toàn bộ) */}
           <div className="p-3 rounded-xl bg-rose-50/90 dark:bg-rose-950/35 border border-rose-200/80 dark:border-rose-800/60">
             <div className="text-[11px] font-bold text-rose-700 dark:text-rose-300 flex items-center justify-between">
-              <span>🧾 Tổng đã chi (Tháng {selectedDate.slice(5, 7)})</span>
+              <span>🧾 + Sổ Chi Tiêu (Tháng {selectedDate.slice(5, 7)})</span>
               <TrendingDown className="w-3.5 h-3.5" />
             </div>
             <div className="text-lg sm:text-xl font-black font-mono text-rose-600 dark:text-rose-400 mt-1">
               {monthExpenseTotal.toLocaleString('vi-VN')}đ
             </div>
             <div className="text-[10px] text-rose-700/80 dark:text-rose-300/80 mt-0.5 font-semibold">
-              Toàn bộ đã tiêu: <span className="font-mono">{allTimeExpenseTotal.toLocaleString('vi-VN')}đ</span>
+              Toàn bộ Sổ Chi: <span className="font-mono">{allTimeExpenseTotal.toLocaleString('vi-VN')}đ</span>
             </div>
           </div>
 
-          {/* Đối chiếu: Còn lại (Kiếm - Chi) */}
+          {/* Đồng hồ 3: = Tổng Cộng Tất Cả (5 + 3 = 8) */}
           <div className="p-3 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/35 border border-indigo-200/80 dark:border-indigo-800/60">
             <div className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 flex items-center justify-between">
-              <span>⚖️ Còn lại (Kiếm − Chi)</span>
+              <span>➕ = Tổng Cộng Tất Cả</span>
               <PiggyBank className="w-3.5 h-3.5" />
             </div>
-            <div
-              className={`text-lg sm:text-xl font-black font-mono mt-1 ${
-                netRemainingVsTet >= 0
-                  ? 'text-indigo-700 dark:text-indigo-300'
-                  : 'text-amber-600 dark:text-amber-400'
-              }`}
-            >
-              {netRemainingVsTet.toLocaleString('vi-VN')}đ
+            <div className="text-lg sm:text-xl font-black font-mono mt-1 text-indigo-700 dark:text-indigo-300">
+              {grandTotalCombined.toLocaleString('vi-VN')}đ
             </div>
             <div className="text-[10px] text-indigo-700/80 dark:text-indigo-300/80 mt-0.5">
-              = {tetJarName} − Tổng đã chi toàn bộ
+              = {tetJarName} + Toàn bộ Sổ Chi
             </div>
           </div>
         </div>
