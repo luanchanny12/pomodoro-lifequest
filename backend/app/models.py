@@ -751,6 +751,31 @@ class MonthlyFixedBill(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class StudyReviewCard(Base):
+    """Thẻ Học Lặp Lại Ngắt Quãng (Spaced Repetition SM-2 + Active Recall) đa môn học."""
+    __tablename__ = "study_review_cards"
+    __table_args__ = (
+        Index("idx_srs_user_due", "user_id", "next_review_date"),
+        Index("idx_srs_user_subject", "user_id", "subject"),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=True, index=True)
+    subject = Column(String, nullable=False, default="Tổng hợp")
+    card_type = Column(String, nullable=False, default="concept")  # "concept" | "vocab"
+    front = Column(Text, nullable=False)
+    back = Column(Text, nullable=False)
+    hint = Column(Text, nullable=True)
+    repetitions = Column(Integer, nullable=False, default=0)
+    interval_days = Column(Integer, nullable=False, default=1)
+    ease_factor = Column(Float, nullable=False, default=2.5)
+    next_review_date = Column(Date, nullable=False, default=date.today, index=True)
+    last_reviewed_at = Column(DateTime, nullable=True)
+    total_reviews = Column(Integer, nullable=False, default=0)
+    lapses = Column(Integer, nullable=False, default=0)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 
 
 

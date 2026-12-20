@@ -941,6 +941,75 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                     db.rollback()
                     details.append(f"Lỗi gửi Weekly Deep Review (Chat ID {chat_id[:4]}***): {str(e)}")
 
+        # 8. Spaced Repetition (SM-2) Active Recall Reminders — 3 mốc trong ngày (08:00, 14:00, 20:00), tự tắt khi ôn sạch 0 thẻ!
+        if setting.user_id:
+            srs_slot = None
+            if now_vn.hour == 8:
+                srs_slot = "morning"
+            elif now_vn.hour == 14:
+                srs_slot = "afternoon"
+            elif now_vn.hour == 20:
+                srs_slot = "evening"
+
+            if srs_slot:
+                from app.models import TelegramChatMessage
+                from app.services.srs_service import get_srs_summary_stats
+
+                srs_marker = f"{today_str}:{srs_slot}"
+                already_srs = (
+                    db.query(TelegramChatMessage.id)
+                    .filter(
+                        TelegramChatMessage.user_id == setting.user_id,
+                        TelegramChatMessage.role == "srs_reminder_marker",
+                        TelegramChatMessage.content == srs_marker,
+                    )
+                    .first()
+                )
+                if not already_srs:
+                    try:
+                        srs_st = get_srs_summary_stats(db, setting.user_id, today=today_vn)
+                        if srs_st["due_today"] > 0:
+                            srs_cid, srs_tid = resolve_telegram_route(setting, "ontap")
+                            if srs_cid == chat_id and srs_tid is None:
+                                # Nếu chưa gắn riêng phòng ontap thì rơi về phòng lich (nếu có)
+                                srs_cid, srs_tid = alert_chat_id, alert_thread_id
+                            deck_summary = " • ".join(
+                                f"<b>{d['subject']}</b> ({d['due_cards']})"
+                                for d in srs_st["decks"]
+                                if d["due_cards"] > 0
+                            )
+                            slot_greeting = {
+                                "morning": "🌅 <b>[Ôn Tập Buổi Sáng - SM-2]</b>",
+                                "afternoon": "☀️ <b>[Nhắc Ôn Nhanh Buổi Chiều - SM-2]</b>",
+                                "evening": "🌙 <b>[Chốt Ôn Tập Tối Nay - SM-2]</b>",
+                            }[srs_slot]
+                            srs_msg = (
+                                f"{slot_greeting}\n"
+                                f"Chào <b>{display_name}</b>, hôm nay bạn còn <code>{srs_st['due_today']} thẻ</code> đến hạn ôn lặp lại ngắt quãng:\n"
+                                f"📚 {deck_summary}\n\n"
+                                f"💡 <i>Bấm ôn nhanh 3 phút để giữ trí nhớ dài hạn, ôn sạch rồi học kiến thức mới tiếp nhé!</i>"
+                            )
+                            srs_kb = {
+                                "inline_keyboard": [
+                                    [{"text": f"🎯 Bắt đầu ôn ngay ({srs_st['due_today']} thẻ)", "callback_data": "srs_start"}]
+                                ]
+                            }
+                            send_telegram_msg(bot_token, srs_cid, srs_msg, reply_markup=srs_kb, message_thread_id=srs_tid)
+                            db.add(
+                                TelegramChatMessage(
+                                    user_id=setting.user_id,
+                                    chat_id=chat_id,
+                                    role="srs_reminder_marker",
+                                    content=srs_marker,
+                                )
+                            )
+                            db.commit()
+                            sent_any = True
+                            details.append(f"Đã gửi nhắc ôn tập SRS ({srs_slot}, {srs_st['due_today']} thẻ) tới Chat ID {chat_id[:4]}***")
+                    except Exception as e:
+                        db.rollback()
+                        details.append(f"Lỗi gửi nhắc ôn tập SRS (Chat ID {chat_id[:4]}***): {str(e)}")
+
     return {
         "status": "success",
         "current_time_vn": current_time_str,

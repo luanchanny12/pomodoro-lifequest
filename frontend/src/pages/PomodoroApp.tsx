@@ -90,6 +90,7 @@ const BackgroundPickerModal = lazy(() => import('@/components/pomodoro/Backgroun
 const RewardShopModal = lazy(() => import('@/components/pomodoro/RewardShopModal').then(m => ({ default: m.RewardShopModal })))
 const TopicGalaxyView = lazy(() => import('@/components/pomodoro/TopicGalaxyView').then(m => ({ default: m.TopicGalaxyView })))
 const TimeWarpCard = lazy(() => import('@/components/pomodoro/TimeWarpCard').then(m => ({ default: m.TimeWarpCard })))
+const SpacedRepetitionTab = lazy(() => import('@/components/pomodoro/SpacedRepetitionTab').then(m => ({ default: m.SpacedRepetitionTab })))
 const TimeCapsuleModal = lazy(() => import('@/components/pomodoro/TimeCapsuleModal').then(m => ({ default: m.TimeCapsuleModal })))
 const EisenhowerMatrixView = lazy(() => import('@/components/pomodoro/EisenhowerMatrixView').then(m => ({ default: m.EisenhowerMatrixView })))
 const NotificationSettingsModal = lazy(() => import('@/components/pomodoro/NotificationSettingsModal').then(m => ({ default: m.NotificationSettingsModal })))
@@ -148,6 +149,7 @@ type MainFlatTab =
   | 'matrix'
   | 'galaxy'
   | 'timewarp'
+  | 'srs'
   | 'logs'
   | 'stats'
 
@@ -2204,13 +2206,13 @@ export default function PomodoroApp() {
                 type="button"
                 onClick={() =>
                   startTransition(() => {
-                    if (!['logs', 'stats', 'galaxy', 'timewarp'].includes(activeTab)) {
+                    if (!['logs', 'stats', 'galaxy', 'timewarp', 'srs'].includes(activeTab)) {
                       setActiveTab('logs')
                     }
                   })
                 }
                 className={`px-3 py-2.5 text-xs sm:text-sm font-extrabold rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                  ['logs', 'stats', 'galaxy', 'timewarp'].includes(activeTab)
+                  ['logs', 'stats', 'galaxy', 'timewarp', 'srs'].includes(activeTab)
                     ? 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-lg shadow-cyan-500/25'
                     : 'text-white/75 hover:text-white hover:bg-white/10'
                 }`}
@@ -2221,8 +2223,20 @@ export default function PomodoroApp() {
             </div>
 
             {/* Bộ chọn phụ gọn nhẹ khi người dùng bấm vào "Nhật ký & Khác" */}
-            {['logs', 'stats', 'galaxy', 'timewarp'].includes(activeTab) && (
+            {['logs', 'stats', 'galaxy', 'timewarp', 'srs'].includes(activeTab) && (
               <div className="mt-3 max-w-xl mx-auto flex flex-wrap items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => setActiveTab('srs'))}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                    activeTab === 'srs'
+                      ? 'bg-cyan-400 text-slate-950 shadow'
+                      : 'bg-white/10 text-white/75 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <Brain className="w-3.5 h-3.5" />
+                  <span>Ôn tập SRS</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => startTransition(() => setActiveTab('logs'))}
@@ -2296,6 +2310,19 @@ export default function PomodoroApp() {
                   <div className="mt-6 space-y-4 animate-in fade-in duration-200">
                     <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-cyan-500/20 border-t-cyan-500 rounded-full animate-spin" /></div>}>
                       <TopicGalaxyView onBackToGoals={() => setActiveTab('goals')} />
+                    </Suspense>
+                  </div>
+                )}
+
+                {activeTab === 'srs' && (
+                  <div className="mt-6 space-y-5 animate-in fade-in duration-200">
+                    <Suspense fallback={<div className="py-12 flex justify-center"><div className="w-6 h-6 border-2 border-cyan-500/20 border-t-cyan-400 rounded-full animate-spin" /></div>}>
+                      <SpacedRepetitionTab
+                        onStartNewStudy={() => {
+                          setActiveTab('goals')
+                          window.scrollTo({ top: 0, behavior: 'smooth' })
+                        }}
+                      />
                     </Suspense>
                   </div>
                 )}

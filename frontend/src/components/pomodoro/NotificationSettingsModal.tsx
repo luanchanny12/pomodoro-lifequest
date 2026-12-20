@@ -775,6 +775,7 @@ export const NotificationSettingsModal: React.FC<NotificationSettingsModalProps>
                             lich: '📅 Lịch & Thông báo',
                             taichinh: '💸 Chi tiêu & Hũ Tết',
                             tamsu: '💬 Tâm sự AI',
+                            ontap: '🧠 Ôn tập & Ghi nhớ',
                             pomo: '⏱️ Pomodoro',
                           }
                           return (

@@ -752,6 +752,26 @@ def build_user_live_context(
     except Exception:
         pass
 
+    # 9. Kho thẻ Học Lặp Lại Ngắt Quãng (Spaced Repetition SM-2)
+    try:
+        from app.services.srs_service import get_srs_summary_stats
+
+        srs_st = get_srs_summary_stats(db, uid, today=today)
+        if srs_st["total_cards"] > 0:
+            deck_str = " | ".join(
+                f"{d['subject']}: {d['due_cards']} cần ôn/{d['total_cards']} thẻ"
+                for d in srs_st["decks"][:8]
+            )
+            sections.append(
+                "\n[KHO THẺ ÔN TẬP LẶP LẠI NGẮT QUÃNG (SRS SM-2)]:\n"
+                f"- Cần ôn hôm nay: {srs_st['due_today']} thẻ | Tổng kho thẻ: {srs_st['total_cards']} thẻ | Đã thuộc sâu (>=14 ngày): {srs_st['mastered_cards']} thẻ.\n"
+                f"- Theo từng môn: {deck_str}"
+            )
+        else:
+            sections.append("\n[KHO THẺ ÔN TẬP LẶP LẠI NGẮT QUÃNG (SRS SM-2)]:\n- Chưa có thẻ ôn tập nào. Khi người dùng kể vừa học môn mới, hãy hỏi xem học những ý nào để tạo thẻ ôn tập!")
+    except Exception:
+        pass
+
     result_ctx = "\n".join(sections)
     if uid and not os.getenv("TESTING"):
         _user_live_context_cache[int(uid)] = (time.time(), result_ctx)
@@ -807,9 +827,24 @@ TELEGRAM_AGENT_SCHEMA: Dict[str, Any] = {
                             "LOG_STUDY_SESSION",
                             "START_POMODORO",
                             "MARK_CLASS_ATTENDANCE",
+                            "ADD_REVIEW_CARDS",
                         ],
                     },
                     "title": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "cards": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "front": {"type": "string"},
+                                "back": {"type": "string"},
+                                "hint": {"type": "string"},
+                                "card_type": {"type": "string"},
+                            },
+                            "required": ["front", "back"],
+                        },
+                    },
                     "amount": {"type": "number"},
                     "hours": {"type": "number"},
                     "minutes": {"type": "integer"},
@@ -886,6 +921,9 @@ def call_gemini_telegram_agent(
         f"  8) Báo giờ ĐÃ học xong (bao gồm cả Mục tiêu lớn LẪN **môn học tự do ngoài mục tiêu lớn**, VD: 'nay học Thương mại điện tử 2 tiếng', 'nay học tiếng anh 1.5h'): dùng `LOG_STUDY_SESSION` (`title: 'Thương mại điện tử'`, `hours: 2.0`). Hệ thống sẽ tự nhận biết nếu môn đó không nằm trong Mục tiêu lớn thì lưu làm **⚡ Học tự do** (vẫn cộng tổng giờ, Streak & Ngọc Pha Lê mà không cộng nhầm vào Mục tiêu lớn!).\n"
         f"  9) Muốn **BẮT ĐẦU BẤM GIỜ POMODORO NGAY BÂY GIỜ** trên Telegram (VD: 'bắt đầu học Thương mại điện tử 45 phút nhé', 'bấm giờ học tiếng anh 25p', 'set pomo 30 phút ôn bài'): dùng `START_POMODORO` (`mode: 'EXECUTE'`, `title: 'Thương mại điện tử'`, `minutes: 45`). Khi hết giờ hệ thống sẽ tự gửi tin nhắn báo nghỉ giải lao và lưu giờ + Ngọc Pha Lê lên Web!\n"
         f"  10) Điểm danh đã đi học hoặc báo nghỉ môn trên trường (VD: 'sáng nay đi học Quản trị dự án rồi'): dùng `MARK_CLASS_ATTENDANCE`.\n"
+        f"  11) **Học Lặp Lại Ngắt Quãng (SRS SM-2) cho MỌI MÔN HỌC** (Python, React, TMĐT, Tiếng Anh, công thức...):\n"
+        f"     • Khi {friendly_name} chỉ mới báo chung chung 'nay tui vừa học Python / vừa học TMĐT / vừa học Tiếng Anh' mà CHƯA kể chi tiết học gì: hãy khen ngắn rồi **CHỦ ĐỘNG HỎI NGƯỢC**: *'Nay học môn đó những phần/khái niệm/từ mới nào thế {friendly_name}, kể vắn tắt 2–3 ý để tui lưu thành thẻ ôn lặp lại ngắt quãng cho nhớ lâu nhé?'*\n"
+        f"     • Khi {friendly_name} kể ra các kiến thức vừa học hoặc danh sách từ mới (VD: 'học list comprehension, lambda' hoặc 'từ mới resilient, procrastinate'): lập tức sinh action `ADD_REVIEW_CARDS` (`mode: 'EXECUTE'`, `subject: '<Tên môn>'`, `title: '<Tên môn>'`, `cards: [{{\"front\": \"Câu hỏi Active Recall hoặc Từ vựng\", \"back\": \"Đáp án ngắn gọn + code mẫu/ví dụ\", \"hint\": \"Gợi ý nhỏ\", \"card_type\": \"concept\" hoặc \"vocab\"}}]`) để lưu ngay vào kho thẻ SM-2! Nhắc họ gõ `/ontap` khi muốn ôn tập.\n"
         f"- Dùng `mode: 'EXECUTE'` khi {friendly_name} yêu cầu bấm giờ `START_POMODORO`, báo kết quả trực tiếp / ra lệnh cập nhật ('nay chạy ship được 320k cập nhật đi', 'ghi vào đi...', 'hãy cộng vào đi', 'cộng vào đi', 'cộng vào sổ', 'bắt đầu học 45p nhé', 'xong việc B rồi', 'đi học môn X rồi') HOẶC nhắn 'ừ / ok / chốt đi / ghi đi' đồng ý với gợi ý ngay trước.\n"
         f"- Dùng `mode: 'SUGGEST'` khi {friendly_name} đang kể chuyện tâm sự tự nhiên ('nay đi uống nước hết 100k với 50k hộp cóc', gửi ảnh bill không kèm lệnh ghi ngay): hỏi khéo để {friendly_name} bấm 1 nút chốt ngay bên dưới.\n"
         f"- QUY TẮC SỐNG CÒN: TUYỆT ĐỐI CẤM nói trong `reply` rằng 'Tui đã ghi / đã cập nhật / đã bấm giờ rồi' mà lại để `actions: []`! Đã nói là ghi/cập nhật/bấm giờ thì BẮT BUỘC phải sinh `actions` tương ứng!\n"
@@ -2348,6 +2386,35 @@ def execute_single_ai_action(
             "summary": f"{label_vn} môn '{matched_sc.course_name}' ({c_date.strftime('%d/%m')}) trên Thời khóa biểu Web",
         }
 
+    if act_type == "ADD_REVIEW_CARDS":
+        from app.services.srs_service import create_review_cards_bulk
+
+        subj = (action.get("subject") or raw_title or "Tổng hợp").strip()[:80]
+        raw_cards = action.get("cards") or []
+        norm_cards = []
+        for rc in raw_cards[:15]:
+            if isinstance(rc, dict) and rc.get("front") and rc.get("back"):
+                norm_cards.append({
+                    "subject": subj,
+                    "card_type": rc.get("card_type") or ("vocab" if any(w in subj.lower() for w in ("tiếng anh", "english", "ielts", "từ vựng")) else "concept"),
+                    "front": str(rc.get("front")).strip(),
+                    "back": str(rc.get("back")).strip(),
+                    "hint": str(rc.get("hint") or "").strip(),
+                })
+        if not norm_cards:
+            return None
+        created_cards = create_review_cards_bulk(db, uid, norm_cards, due_today=False)
+        if not created_cards:
+            return None
+        invalidate_user_cache(user)
+        return {
+            "status": "EXECUTED",
+            "type": "ADD_REVIEW_CARDS",
+            "record_id": created_cards[0].id,
+            "card_ids": [c.id for c in created_cards],
+            "summary": f"Đã tạo {len(created_cards)} thẻ ôn tập SM-2 môn '{subj}' (hẹn ôn lần 1 vào ngày mai, gõ /ontap để ôn thử ngay)",
+        }
+
     if act_type == "ADD_FIXED_BILL":
         amt = round(abs(float(action.get("amount") or 0)), 0)
         if amt <= 0 or amt > 500_000_000:
@@ -2657,6 +2724,16 @@ def undo_executed_ai_actions(
             if tm and tm.status == "running":
                 tm.status = "cancelled"
                 undone_summaries.append(f"Đã hủy phiên bấm giờ '{tm.topic}'")
+        elif act_type == "ADD_REVIEW_CARDS":
+            from app.models import StudyReviewCard
+
+            c_ids = item.get("card_ids") or ([rec_id] if rec_id else [])
+            if c_ids:
+                db.query(StudyReviewCard).filter(
+                    StudyReviewCard.id.in_(c_ids),
+                    StudyReviewCard.user_id == uid,
+                ).update({StudyReviewCard.is_active: False}, synchronize_session=False)
+                undone_summaries.append(f"Đã xóa {len(c_ids)} thẻ ôn tập vừa tạo")
         elif act_type == "ADD_FIXED_BILL":
             fb = db.query(MonthlyFixedBill).filter(MonthlyFixedBill.id == rec_id, MonthlyFixedBill.user_id == uid).first()
             if fb:
@@ -2737,6 +2814,8 @@ def build_suggestion_button_label(actions: List[Dict[str, Any]]) -> str:
         return f"✅ Chốt ca chạy +{int(amt):,}đ" if amt > 0 else "✅ Chốt ca chạy"
     if act_type == "ALLOCATE_TO_GOAL":
         return f"✅ Trích góp {int(amt):,}đ" if amt > 0 else "✅ Góp vào mục tiêu"
+    if act_type == "ADD_REVIEW_CARDS":
+        return f"🧠 Lưu thẻ ôn {title or 'mới'}"
     if act_type == "ADD_FIXED_BILL":
         return f"✅ Thêm phí tháng: {title or 'Mới'}"
     if act_type == "RESERVE_FIXED_BILL":
@@ -2850,6 +2929,8 @@ def handle_natural_telegram_conversation(
         live_context += "\n\n[NGỮ CẢNH PHÒNG CHAT]: Người dùng đang ở phòng riêng **💬 Tâm Sự & Phân Tích Sâu** — hãy ưu tiên đồng cảm sâu sắc, gỡ rối tâm lý, chiến lược học tập & cân bằng cuộc sống (chế độ Deep Coaching)."
     elif room_role == "pomo":
         live_context += "\n\n[NGỮ CẢNH PHÒNG CHAT]: Người dùng đang ở phòng riêng **⏱️ Học Tập & Pomodoro** — hãy tập trung vào bấm giờ học, tiến độ mục tiêu lớn & chống xao nhãng."
+    elif room_role == "ontap":
+        live_context += "\n\n[NGỮ CẢNH PHÒNG CHAT]: Người dùng đang ở phòng riêng **🧠 Ôn Tập & Ghi Nhớ (SRS SM-2)** — khi họ kể vừa học môn mới, hãy hỏi ngược chi tiết để tạo thẻ `ADD_REVIEW_CARDS`, hoặc chấm câu trả lời ôn tập của họ và khuyến khích ôn sạch thẻ rồi học kiến thức mới tiếp!"
     extra_keys_db = (getattr(setting, "extra_gemini_keys", None) or "").strip() if setting else None
     ctx_tok = _current_extra_keys_var.set(extra_keys_db or None)
     try:

@@ -381,6 +381,41 @@ export interface CashflowCategoryStat {
   count: number
 }
 
+export interface SrsDeckSummary {
+  subject: string
+  total_cards: number
+  due_cards: number
+  mastered_cards: number
+  card_type: string
+}
+
+export interface SrsSummaryResponse {
+  total_cards: number
+  due_today: number
+  mastered_cards: number
+  reviewed_today: number
+  all_done_today: boolean
+  decks: SrsDeckSummary[]
+}
+
+export interface StudyReviewCard {
+  id: number
+  subject: string
+  card_type: 'concept' | 'vocab' | string
+  front: string
+  back: string
+  hint?: string | null
+  repetitions: number
+  interval_days: number
+  ease_factor: number
+  next_review_date: string
+  is_due: boolean
+  days_until_review: number
+  is_mastered: boolean
+  total_reviews: number
+  lapses: number
+}
+
 export interface MonthlyFixedBill {
   id: number
   title: string
@@ -1680,6 +1715,50 @@ export const focusService = {
     sync_interval_days?: number
   }): Promise<PhenikaaSyncStatus> => {
     const res = await api.put('/finance/phenikaa/configure-sync', data)
+    return res.data
+  },
+
+  getSrsSummary: async (): Promise<SrsSummaryResponse> => {
+    const res = await api.get('/srs/summary')
+    return res.data
+  },
+
+  getSrsCards: async (subject?: string, dueOnly = false): Promise<StudyReviewCard[]> => {
+    const res = await api.get('/srs/cards', {
+      params: { subject: subject || undefined, due_only: dueOnly },
+    })
+    return res.data
+  },
+
+  createSrsCard: async (data: {
+    subject: string
+    card_type?: string
+    front: string
+    back: string
+    hint?: string
+    due_today?: boolean
+  }): Promise<StudyReviewCard> => {
+    const res = await api.post('/srs/cards', data)
+    return res.data
+  },
+
+  reviewSrsCard: async (
+    cardId: number,
+    quality: 1 | 3 | 4 | 5
+  ): Promise<{
+    card: StudyReviewCard
+    pearls_awarded: number
+    next_interval_days: number
+    next_review_date: string
+    remaining_due_today: number
+    all_done_today: boolean
+  }> => {
+    const res = await api.post(`/srs/cards/${cardId}/review`, { quality })
+    return res.data
+  },
+
+  deleteSrsCard: async (cardId: number): Promise<{ status: string; id: number }> => {
+    const res = await api.delete(`/srs/cards/${cardId}`)
     return res.data
   },
 

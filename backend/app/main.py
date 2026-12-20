@@ -27,6 +27,7 @@ from app.routers import (
 from app.routers.focus.finance_jars import router as finance_router
 from app.routers.focus.telegram_chat import router as telegram_chat_router
 from app.routers.focus.bank_webhook import router as bank_webhook_router
+from app.routers.focus.srs import router as srs_router
 import app.models
 import app.models_auth
 import app.models_squad
@@ -295,6 +296,7 @@ app.include_router(squads.router)
 app.include_router(finance_router, prefix="/api/finance", tags=["Financial Jars & Tet Plan"])
 app.include_router(telegram_chat_router, prefix="/api/notifications", tags=["Telegram Interactive Bot"])
 app.include_router(bank_webhook_router, prefix="/api/finance", tags=["Bank Webhooks"])
+app.include_router(srs_router, prefix="/api/srs", tags=["Spaced Repetition SRS"])
 
 @app.get("/")
 def root():

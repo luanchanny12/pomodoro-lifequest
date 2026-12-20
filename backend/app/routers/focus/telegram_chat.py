@@ -67,7 +67,8 @@ BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
     {"command": "nho", "description": "🧠 Xem & quản lý các thói quen AI đang ghi nhớ về bạn"},
     {"command": "apikey", "description": "🔑 Xem & thêm API Key Gemini xoay vòng không giới hạn"},
     {"command": "clear", "description": "🧹 Xóa lịch sử trò chuyện cũ để đổi chủ đề AI"},
-    {"command": "gankenh", "description": "🗂️ Tách phòng thông báo Lịch / Chi tiêu / Tâm sự (Topics)"},
+    {"command": "ontap", "description": "🧠 Ôn tập lặp lại ngắt quãng (SM-2) & gợi nhắc học mới"},
+    {"command": "gankenh", "description": "🗂️ Tách phòng thông báo Lịch / Chi tiêu / Tâm sự / Ôn tập"},
     {"command": "help", "description": "📋 Mở bảng nút bấm & hướng dẫn nhanh"},
 ]
 
@@ -79,8 +80,83 @@ ROUTE_KEY_LABELS: Dict[str, str] = {
     "lich": "📅 Lịch học & Thông báo tự động",
     "taichinh": "💸 Chi tiêu & Hũ Tết",
     "tamsu": "💬 Tâm sự & Phân tích sâu AI",
+    "ontap": "🧠 Ôn tập & Ghi nhớ (SRS SM-2)",
     "pomo": "⏱️ Học tập & Bấm giờ Pomodoro",
 }
+
+
+def _build_srs_question_payload(
+    card: Any,
+    remaining_count: int,
+    show_hint: bool = False,
+    show_back: bool = False,
+) -> tuple:
+    import html as _html
+    from app.services.srs_service import compute_sm2_next
+
+    subj = _html.escape(str(card.subject or "Tổng hợp"))
+    front = _html.escape(str(card.front or ""))
+    back = _html.escape(str(card.back or ""))
+    hint = _html.escape(str(card.hint or "")) if card.hint else ""
+    type_icon = "🇬🇧" if card.card_type == "vocab" else "💡"
+
+    lines = [
+        f"🧠 <b>ÔN TẬP LẶP LẠI NGẮT QUÃNG (SM-2)</b> • Còn <code>{remaining_count}</code> thẻ",
+        f"📚 <b>Môn:</b> {type_icon} <code>{subj}</code> | Lần nhớ: <b>{int(card.repetitions or 0)}</b>\n",
+        f"❓ <b>Câu hỏi / Từ vựng:</b>\n{front}",
+    ]
+    if show_hint and hint:
+        lines.append(f"\n💡 <i>Gợi ý: {hint}</i>")
+
+    if not show_back:
+        row_btns = []
+        if hint and not show_hint:
+            row_btns.append({"text": "💡 Gợi ý", "callback_data": f"srs_hint_{card.id}"})
+        row_btns.append({"text": "👀 Xem đáp án", "callback_data": f"srs_show_{card.id}"})
+        kb = {"inline_keyboard": [row_btns]}
+    else:
+        lines.append(f"\n✅ <b>Đáp án & Giải thích:</b>\n{back}")
+        lines.append("\n👇 <i>Bạn nhớ thẻ này ở mức nào? (Hệ thống tự tính lịch ôn tiếp theo SM-2):</i>")
+        _, iv1, _, _, _ = compute_sm2_next(card.repetitions or 0, card.interval_days or 1, card.ease_factor or 2.5, 1)
+        _, iv3, _, _, _ = compute_sm2_next(card.repetitions or 0, card.interval_days or 1, card.ease_factor or 2.5, 3)
+        _, iv4, _, _, _ = compute_sm2_next(card.repetitions or 0, card.interval_days or 1, card.ease_factor or 2.5, 4)
+        _, iv5, _, _, _ = compute_sm2_next(card.repetitions or 0, card.interval_days or 1, card.ease_factor or 2.5, 5)
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": f"😵 Quên ({iv1}d)", "callback_data": f"srs_rate_{card.id}_1"},
+                    {"text": f"😓 Khó ({iv3}d)", "callback_data": f"srs_rate_{card.id}_3"},
+                ],
+                [
+                    {"text": f"🙂 Nhớ tốt ({iv4}d)", "callback_data": f"srs_rate_{card.id}_4"},
+                    {"text": f"🚀 Quá dễ ({iv5}d)", "callback_data": f"srs_rate_{card.id}_5"},
+                ],
+            ]
+        }
+    return "\n".join(lines), kb
+
+
+def _build_srs_all_done_payload(friendly_name: str, stats: Dict[str, Any], bonus_note: str = "") -> tuple:
+    deck_lines = "\n".join(
+        f"• <code>{d['subject']}</code>: {d['total_cards']} thẻ ({d['mastered_cards']} đã thuộc sâu)"
+        for d in (stats.get("decks") or [])[:6]
+    )
+    msg = (
+        f"🎉 <b>ĐỈNH QUÁ {friendly_name.upper()} ƠI! ĐÃ ÔN SẠCH HẾT THẺ HÔM NAY RỒI!</b>{bonus_note}\n\n"
+        f"📊 <b>Kho trí nhớ của {friendly_name}:</b> {stats['total_cards']} thẻ • {stats['mastered_cards']} thẻ đã thuộc sâu (≥14 ngày)\n"
+        f"{deck_lines}\n\n"
+        f"🔥 <b>Não đang nóng máy cực tốt — ôn hết rồi thì HỌC KIẾN THỨC MỚI TIẾP ĐI NÀO!</b>\n"
+        f"<i>(Học xong nhớ kể lại cho tui để tạo thêm thẻ ôn tập ngắt quãng nhé!)</i>"
+    )
+    kb = {
+        "inline_keyboard": [
+            [
+                {"text": "⏱️ Học mới 25 phút", "callback_data": "pomostart_25_0"},
+                {"text": "⚡ Học mới 45 phút", "callback_data": "pomostart_45_0"},
+            ]
+        ]
+    }
+    return msg, kb
 
 
 def _detect_room_role_for_chat(
@@ -492,6 +568,92 @@ def process_telegram_update_payload(
         user_id = setting.user_id if setting else None
 
         if not token:
+            return {"ok": True}
+
+        # Nút Học Lặp Lại Ngắt Quãng (SRS SM-2): srs_start, srs_hint_<id>, srs_show_<id>, srs_rate_<id>_<q>
+        if data == "srs_start":
+            from app.services.srs_service import get_due_cards, get_srs_summary_stats
+            from app.services.telegram_ai_service import resolve_friendly_first_name
+
+            user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+            friendly = resolve_friendly_first_name(user_obj)
+            due = get_due_cards(db, user_id, limit=50)
+            if not due:
+                st = get_srs_summary_stats(db, user_id)
+                done_msg, done_kb = _build_srs_all_done_payload(friendly, st)
+                answer_telegram_callback(token, cq_id, "Bạn đã ôn sạch hết thẻ hôm nay rồi!")
+                send_telegram_interactive_msg(token, chat_id, done_msg, reply_markup=done_kb)
+                return {"ok": True}
+            q_html, q_kb = _build_srs_question_payload(due[0], len(due))
+            answer_telegram_callback(token, cq_id, f"Bắt đầu ôn {len(due)} thẻ!")
+            send_telegram_interactive_msg(token, chat_id, q_html, reply_markup=q_kb)
+            return {"ok": True}
+
+        srs_view_cb = re.match(r"^srs_(hint|show)_(\d+)$", data)
+        if srs_view_cb:
+            from app.models import StudyReviewCard
+            from app.services.srs_service import get_due_cards
+
+            v_mode = srs_view_cb.group(1)
+            cid_card = int(srs_view_cb.group(2))
+            card = db.query(StudyReviewCard).filter(
+                StudyReviewCard.id == cid_card,
+                StudyReviewCard.user_id == user_id if user_id else StudyReviewCard.user_id.is_(None),
+                StudyReviewCard.is_active == True,
+            ).first()
+            if not card:
+                answer_telegram_callback(token, cq_id, "Không tìm thấy thẻ ôn tập!")
+                return {"ok": True}
+            due_cnt = max(1, len(get_due_cards(db, user_id, limit=100)))
+            q_html, q_kb = _build_srs_question_payload(
+                card,
+                due_cnt,
+                show_hint=(v_mode == "hint"),
+                show_back=(v_mode == "show"),
+            )
+            answer_telegram_callback(token, cq_id, "Đã mở!" if v_mode == "show" else "Đã hiện gợi ý!")
+            edit_telegram_msg(token, chat_id, message_id, q_html, reply_markup=q_kb)
+            return {"ok": True}
+
+        srs_rate_cb = re.match(r"^srs_rate_(\d+)_([1345])$", data)
+        if srs_rate_cb:
+            from app.models import StudyReviewCard
+            from app.services.srs_service import get_due_cards, get_srs_summary_stats, submit_card_review
+            from app.services.telegram_ai_service import resolve_friendly_first_name
+
+            cid_card = int(srs_rate_cb.group(1))
+            q_val = int(srs_rate_cb.group(2))
+            card = db.query(StudyReviewCard).filter(
+                StudyReviewCard.id == cid_card,
+                StudyReviewCard.user_id == user_id if user_id else StudyReviewCard.user_id.is_(None),
+                StudyReviewCard.is_active == True,
+            ).first()
+            if not card:
+                answer_telegram_callback(token, cq_id, "Không tìm thấy thẻ ôn tập!")
+                return {"ok": True}
+
+            res = submit_card_review(db, card, q_val)
+            q_labels = {1: "😵 Quên", 3: "😓 Khó nhớ", 4: "🙂 Nhớ tốt", 5: "🚀 Quá dễ"}
+            answer_telegram_callback(token, cq_id, f"{q_labels.get(q_val, '')} • Hẹn ôn sau {res['next_interval_days']} ngày (+{res['pearls_awarded']}💎)")
+            edit_telegram_msg(
+                token,
+                chat_id,
+                message_id,
+                f"✅ <b>Đã ôn:</b> {card.front[:120]}\n"
+                f"• Mức nhớ: <b>{q_labels.get(q_val, '')}</b> → Hẹn ôn lại sau <code>{res['next_interval_days']} ngày</code> ({res['next_review_date']}) | <code>+{res['pearls_awarded']} 💎</code>",
+                reply_markup={"inline_keyboard": []},
+            )
+
+            next_due = get_due_cards(db, user_id, limit=50)
+            if next_due:
+                nq_html, nq_kb = _build_srs_question_payload(next_due[0], len(next_due))
+                send_telegram_interactive_msg(token, chat_id, nq_html, reply_markup=nq_kb)
+            else:
+                user_obj = db.query(User).filter(User.id == user_id).first() if user_id else None
+                friendly = resolve_friendly_first_name(user_obj)
+                st = get_srs_summary_stats(db, user_id)
+                done_msg, done_kb = _build_srs_all_done_payload(friendly, st, bonus_note=f"\n💎 <i>Vừa cộng +{res['pearls_awarded']} Ngọc Pha Lê!</i>")
+                send_telegram_interactive_msg(token, chat_id, done_msg, reply_markup=done_kb)
             return {"ok": True}
 
         # Nút điều khiển phiên Pomodoro trên Telegram: pomo_finish_<id>, pomo_add15_<id>, pomo_cancel_<id>
@@ -1349,7 +1511,7 @@ def process_telegram_update_payload(
             arg_gk = parts_gk[1] if len(parts_gk) >= 2 else "xem"
             routes = parse_telegram_channel_routes(setting)
 
-            if arg_gk in ("lich", "taichinh", "tamsu", "pomo"):
+            if arg_gk in ("lich", "taichinh", "tamsu", "ontap", "pomo"):
                 routes[arg_gk] = {"chat_id": chat_id, "thread_id": thread_id}
                 setting.telegram_channel_routes = json.dumps(routes, ensure_ascii=False)
                 db.commit()
@@ -1398,6 +1560,31 @@ def process_telegram_update_payload(
                 "   • <code>/gankenh xoa all</code> → Gỡ hết để về lại 1 khung chat như cũ"
             )
             send_telegram_interactive_msg(token, chat_id, "\n".join(status_lines))
+            return {"ok": True}
+
+        if text_lower == "/ontap" or text_lower.startswith("/ontap ") or text_lower in ["ôn tập", "on tap", "🧠 ôn tập"]:
+            from app.services.srs_service import get_due_cards, get_srs_summary_stats
+
+            subj_arg = text[6:].strip() if text_lower.startswith("/ontap ") else None
+            due_cards = get_due_cards(db, user_id, subject=subj_arg, limit=50)
+            st = get_srs_summary_stats(db, user_id)
+            if due_cards:
+                q_html, q_kb = _build_srs_question_payload(due_cards[0], len(due_cards))
+                send_telegram_interactive_msg(token, chat_id, q_html, reply_markup=q_kb)
+            elif st["total_cards"] == 0:
+                send_telegram_interactive_msg(
+                    token,
+                    chat_id,
+                    f"🧠 <b>Kho thẻ ôn tập lặp lại ngắt quãng của {friendly_name} đang trống!</b>\n\n"
+                    f"💡 Cứ nhắn tự nhiên kiểu:\n"
+                    f"• <i>\"Nay tui vừa học Python: list comprehension, lambda, decorator\"</i>\n"
+                    f"• <i>\"Nay học TMĐT về mô hình B2B, B2C, C2C\"</i>\n"
+                    f"• <i>\"Nay học Tiếng Anh có từ mới resilient, procrastinate\"</i>\n\n"
+                    f"Tui sẽ tự tạo thẻ Active Recall và hẹn lịch ôn theo công thức SM-2 cho {friendly_name} nhớ siêu lâu nha!",
+                )
+            else:
+                done_msg, done_kb = _build_srs_all_done_payload(friendly_name, st)
+                send_telegram_interactive_msg(token, chat_id, done_msg, reply_markup=done_kb)
             return {"ok": True}
 
         if text_lower in ["/dubao", "dự báo", "du bao", "🔮 dự báo"]:
