@@ -434,6 +434,16 @@ def _run_ai_conversation_worker(
         for idx, chunk in enumerate(chunks):
             attach_markup = (markup or MAIN_REPLY_KEYBOARD) if idx == len(chunks) - 1 else None
             send_telegram_interactive_msg(token, chat_id, chunk, reply_markup=attach_markup)
+    except Exception as exc:
+        print(f"[Telegram AI Worker Error] chat={chat_id} err={exc}", flush=True)
+        try:
+            send_telegram_interactive_msg(
+                token,
+                chat_id,
+                "⚠️ Tui vừa gặp trục trặc kỹ thuật nhỏ khi xử lý tin nhắn này, bạn nhắn lại giúp tui sau vài giây nhé!",
+            )
+        except Exception:
+            pass
     finally:
         worker_db.close()
         _current_telegram_thread_id.reset(tid_tok)
