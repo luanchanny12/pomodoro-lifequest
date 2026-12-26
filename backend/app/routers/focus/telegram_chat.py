@@ -1563,7 +1563,7 @@ def process_telegram_update_payload(
             send_telegram_interactive_msg(token, chat_id, "\n".join(status_lines))
             return {"ok": True}
 
-        if text_lower in ["/baothuc", "báo thức", "bao thuc", "⏰ báo thức"]:
+        if text_lower in ["/baothuc", "báo thức", "bao thuc", "⏰ báo thức"] or text_lower.startswith("/baothuc "):
             from app.routers.notifications import ensure_ios_shortcut_token
 
             ios_tok = ensure_ios_shortcut_token(db, setting)
@@ -1572,8 +1572,40 @@ def process_telegram_update_payload(
                 or os.getenv("RENDER_EXTERNAL_URL")
                 or "https://pomodoro-lifequest.onrender.com"
             ).rstrip("/")
-            alarms_url = f"{api_base}/api/notifications/ios-alarms?token={ios_tok}&auto_ack=true&include_school=true"
+            alarms_url_chat = f"{api_base}/api/notifications/ios-alarms?token={ios_tok}&auto_ack=true&include_school=false"
+            alarms_url_daily = f"{api_base}/api/notifications/ios-alarms?token={ios_tok}&auto_ack=true&include_school=true"
             trigger_url = f"{api_base}/api/notifications/ios-shortcut-trigger?name=SyncLifeQuestAlarm"
+
+            bt_parts = text_lower.split()
+            bt_arg = bt_parts[1] if len(bt_parts) >= 2 else ""
+
+            if bt_arg in ("test", "thu", "thử"):
+                target_dt = vn_now() + datetime.timedelta(minutes=5)
+                t_hhmm = target_dt.strftime("%H:%M")
+                test_task = DailyMatrixTask(
+                    user_id=user_id,
+                    title="⏰ Test báo thức iPhone từ Telegram",
+                    date=target_dt.date(),
+                    scheduled_time=t_hhmm,
+                    quadrant=1,
+                    is_completed=False,
+                    alarm_synced_at=None,
+                )
+                db.add(test_task)
+                db.commit()
+
+                msg_test = (
+                    f"🧪 <b>ĐÃ XẾP BÁO THỨC TEST LÚC <code>{t_hhmm}</code> ({target_dt.strftime('%d/%m')})!</b>\n\n"
+                    f"• Cách 1 (0 chạm): <b>Vuốt thoát app Telegram</b> trên iPhone → đợi 2 giây → mở app <b>Đồng hồ (Clock)</b> kiểm tra báo thức <code>{t_hhmm}</code> đã tự bật chưa!\n"
+                    f"• Cách 2 (1 chạm): Bấm luôn nút bên dưới để chạy Phím tắt <code>SyncLifeQuestAlarm</code> ngay lập tức."
+                )
+                kb_test = {
+                    "inline_keyboard": [
+                        [{"text": f"⏰ Đồng bộ báo thức test {t_hhmm} ngay", "url": trigger_url}]
+                    ]
+                }
+                send_telegram_interactive_msg(token, chat_id, msg_test, reply_markup=kb_test)
+                return {"ok": True}
 
             pending_cnt = (
                 db.query(DailyMatrixTask)
@@ -1589,18 +1621,21 @@ def process_telegram_update_payload(
                 else 0
             )
             msg_bt = (
-                f"⏰ <b>KẾT NỐI BÁO THỨC THẬT TRÊN IPHONE (APPLE SHORTCUTS)</b>\n\n"
-                f"• Hiện có <code>{pending_cnt}</code> việc hẹn giờ mới đang chờ đồng bộ sang Đồng hồ iPhone.\n"
-                f"• 🔗 <b>Link API riêng của {friendly_name}</b> <i>(chạm để copy)</i>:\n"
-                f"<code>{alarms_url}</code>\n\n"
-                f"📱 <b>Cài 1 lần duy nhất trên iPhone (4 bước, ~1 phút):</b>\n"
-                f"1) Mở app <b>Phím tắt (Shortcuts)</b> → bấm <b>+</b> → đặt tên đúng là <code>SyncLifeQuestAlarm</code>.\n"
-                f"2) Thêm tác vụ <b>Get Contents of URL</b> → dán Link API ở trên vào.\n"
-                f"3) Thêm <b>Get Dictionary Value</b> (Key: <code>alarms</code>) → thêm <b>Repeat with Each</b>.\n"
-                f"4) Trong vòng lặp thêm <b>Create Alarm</b> (Giờ: <code>Repeat Item → time</code>, Nhãn: <code>Repeat Item → label</code>).\n\n"
-                f"🤖 <b>Để iPhone TỰ ĐỘNG đặt báo thức mỗi ngày không cần chạm:</b>\n"
-                f"Vào tab <b>Tự động hóa (Automation)</b> → tạo 2 lịch <b>06:00</b> &amp; <b>22:30</b> hằng ngày → chọn <b>Run Immediately (Chạy ngay)</b> → chạy <code>SyncLifeQuestAlarm</code>!\n\n"
-                f"💡 <i>Từ giờ cứ nhắn 'Mai 7h30 nhắc tui nộp bài', dưới tin nhắn sẽ có nút bấm đặt báo thức iPhone ngay 1 chạm!</i>"
+                f"⏰ <b>TỰ ĐỘNG BẮN BÁO THỨC TỪ TELEGRAM SANG IPHONE (0 CHẠM)</b>\n\n"
+                f"• Hiện có <code>{pending_cnt}</code> báo thức mới đang chờ đồng bộ vào Đồng hồ iPhone.\n\n"
+                f"1️⃣ <b>LINK 1 — Khi nhắn Bot xong vuốt thoát Telegram</b> <i>(chỉ lấy báo thức bạn vừa dặn Bot, siêu nhanh)</i>:\n"
+                f"<code>{alarms_url_chat}</code>\n\n"
+                f"2️⃣ <b>LINK 2 — Chạy lúc 06:00 sáng hằng ngày</b> <i>(tự đặt báo thức trước giờ học Phenikaa 60p + ca chạy)</i>:\n"
+                f"<code>{alarms_url_daily}</code>\n\n"
+                f"📱 <b>Cài 1 lần duy nhất (~45 giây trên iPhone):</b>\n"
+                f"• Mở app <b>Phím tắt (Shortcuts)</b> → bấm <b>+</b> → đặt tên đúng là <code>SyncLifeQuestAlarm</code>:\n"
+                f"  1) <b>Lấy nội dung của URL</b> → dán <b>Link 1</b> ở trên.\n"
+                f"  2) <b>Lấy giá trị từ điển</b> (Khóa: <code>alarms</code>) → thêm <b>Lặp lại với từng mục</b>.\n"
+                f"  3) Trong vòng lặp thêm <b>Tạo báo thức (Create Alarm)</b>: Giờ chọn <code>Mục lặp lại → datetime_str</code> (hoặc <code>time</code>), Nhãn chọn <code>Mục lặp lại → label</code>.\n"
+                f"• Vào tab <b>Tự động hóa (Automation)</b> → bấm <b>+</b>:\n"
+                f"  • Chọn <b>Ứng dụng (App) → Telegram → Đã đóng (Is Closed) → Chạy ngay lập tức (Run Immediately)</b> → chọn chạy <code>SyncLifeQuestAlarm</code>.\n"
+                f"  • <i>(Tùy chọn)</i> Tạo thêm Phím tắt thứ 2 dán <b>Link 2</b> và gắn Tự động hóa <b>06:00 hằng ngày (Run Immediately)</b> cho lịch học Phenikaa!\n\n"
+                f"🧪 <i>Cài xong gõ <code>/baothuc test</code> để tạo báo thức thử sau 5 phút và vuốt thoát Telegram kiểm tra ngay nhé {friendly_name}!</i>"
             )
             kb_bt = {
                 "inline_keyboard": [

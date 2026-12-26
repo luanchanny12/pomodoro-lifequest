@@ -124,14 +124,19 @@ def test_timed_add_task_ios_alarm_api_dedup_and_baothuc_cmd(tg_ai_user, monkeypa
     finally:
         db.close()
 
-    # 1st call to /api/notifications/ios-alarms -> returns the 07:30 task alarm and auto-acks
+    # 1st call to /api/notifications/ios-alarms -> returns the 07:30 task alarm (with datetime_str) and auto-acks
     r1 = client.get(
         "/api/notifications/ios-alarms",
         params={"token": ios_tok, "auto_ack": True, "include_school": False},
     )
     assert r1.status_code == 200
     alarms1 = r1.json()["alarms"]
-    assert any(a["time"] == "07:30" and "Đi nộp bài thực hành" in a["label"] for a in alarms1)
+    assert any(
+        a["time"] == "07:30"
+        and a["datetime_str"] == f"{tomorrow.isoformat()} 07:30"
+        and "Đi nộp bài thực hành" in a["label"]
+        for a in alarms1
+    )
 
     # 2nd call -> task alarm already acked, no duplicate!
     r2 = client.get(
@@ -146,7 +151,7 @@ def test_timed_add_task_ios_alarm_api_dedup_and_baothuc_cmd(tg_ai_user, monkeypa
     assert r_trig.status_code == 200
     assert "shortcuts://run-shortcut?name=SyncLifeQuestAlarm" in r_trig.text
 
-    # /baothuc command check
+    # /baothuc command check -> returns BOTH separate links (include_school=false & include_school=true)
     sent = []
     monkeypatch.setattr(
         telegram_chat,
@@ -159,9 +164,28 @@ def test_timed_add_task_ios_alarm_api_dedup_and_baothuc_cmd(tg_ai_user, monkeypa
             {"update_id": 997002, "message": {"chat": {"id": int(chat_id)}, "text": "/baothuc"}},
             db2,
         )
+        telegram_chat.process_telegram_update_payload(
+            {"update_id": 997003, "message": {"chat": {"id": int(chat_id)}, "text": "/baothuc test"}},
+            db2,
+        )
     finally:
         db2.close()
 
-    assert len(sent) == 1
+    assert len(sent) == 2
     assert ios_tok in sent[0]["text"]
+    assert "include_school=false" in sent[0]["text"]
+    assert "include_school=true" in sent[0]["text"]
     assert "SyncLifeQuestAlarm" in sent[0]["text"]
+    assert "ĐÃ XẾP BÁO THỨC TEST" in sent[1]["text"]
+
+    # Calling /api/notifications/ios-alarms right after /baothuc test returns the test alarm with datetime_str
+    r_test = client.get(
+        "/api/notifications/ios-alarms",
+        params={"token": ios_tok, "auto_ack": True, "include_school": False},
+    )
+    assert r_test.status_code == 200
+    test_alarms = r_test.json()["alarms"]
+    assert any(
+        "Test báo thức iPhone từ Telegram" in a["label"] and a.get("datetime_str")
+        for a in test_alarms
+    )
