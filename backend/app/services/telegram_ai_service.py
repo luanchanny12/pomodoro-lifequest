@@ -421,58 +421,119 @@ def build_user_live_context(
     if persona_mem:
         sections.append(f"\n[GHI NHỚ THÓI QUEN & HOÀN CẢNH CÁ NHÂN CỦA {friendly_name.upper()}]:\n{persona_mem}")
 
-    # 1. Thời khóa biểu trường học thực tế của riêng tài khoản này
+    # 1 & 2. BẢN ĐỒ LỊCH CHÍNH XÁC TỪNG NGÀY — 14 NGÀY TỚI (Ghép chuẩn: Lịch học Phenikaa + Ngày nghỉ lễ + Việc theo ngày/giờ + Ca chạy + Phí cố định)
     schedules = (
         db.query(SchoolClassSchedule)
         .filter(SchoolClassSchedule.user_id == uid, SchoolClassSchedule.is_active == True)
         .order_by(SchoolClassSchedule.day_of_week.asc(), SchoolClassSchedule.start_time.asc())
         .all()
     )
-    if schedules:
-        school_names = sorted({(sc.school_name or "Trường học").strip() for sc in schedules if sc.course_name})
-        school_label = ", ".join(school_names) if school_names else "Trường học"
-        today_cls = _get_classes_for_date(db, uid, today, schedules)
-        tomorrow_cls = _get_classes_for_date(db, uid, tomorrow, schedules)
-        sections.append(
-            f"\n[LỊCH HỌC TẠI {school_label.upper()} - HÔM NAY ({today.isoformat()})]:\n"
-            + ("\n".join(today_cls) if today_cls else "- Hôm nay trống lịch học trên trường.")
+    horizon_end = today + datetime.timedelta(days=13)
+    att_14d_rows = (
+        db.query(SchoolClassAttendance)
+        .filter(
+            SchoolClassAttendance.user_id == uid,
+            SchoolClassAttendance.class_date >= today,
+            SchoolClassAttendance.class_date <= horizon_end,
         )
-        sections.append(
-            f"\n[LỊCH HỌC NGÀY MAI ({tomorrow.isoformat()})]:\n"
-            + ("\n".join(tomorrow_cls) if tomorrow_cls else "- Ngày mai trống lịch học trên trường.")
+        .all()
+    )
+    att_14d_map = {(a.schedule_id, a.class_date): a for a in att_14d_rows}
+
+    tasks_14d = (
+        db.query(DailyMatrixTask)
+        .filter(
+            DailyMatrixTask.user_id == uid,
+            DailyMatrixTask.date >= today,
+            DailyMatrixTask.date <= horizon_end,
         )
-        week_lines = [
-            f"- {DAY_NAMES_VN.get(sc.day_of_week, f'Thứ {sc.day_of_week}')}: {sc.start_time}-{sc.end_time} | {sc.course_name} | Phòng {sc.room or 'Chưa rõ'}"
-            for sc in schedules
-        ]
-        sections.append(f"\n[THỜI KHÓA BIỂU CẢ TUẦN CỦA {friendly_name.upper()}]:\n" + "\n".join(week_lines))
-    else:
+        .order_by(DailyMatrixTask.date.asc(), DailyMatrixTask.scheduled_time.asc(), DailyMatrixTask.quadrant.asc(), DailyMatrixTask.id.asc())
+        .all()
+    )
+    tasks_by_date: Dict[datetime.date, List[DailyMatrixTask]] = {}
+    for tk in tasks_14d:
+        tasks_by_date.setdefault(tk.date, []).append(tk)
+
+    shifts_14d = (
+        db.query(GigShiftPlan)
+        .filter(
+            GigShiftPlan.user_id == uid,
+            GigShiftPlan.shift_date >= today,
+            GigShiftPlan.shift_date <= horizon_end,
+            GigShiftPlan.status != "skipped",
+        )
+        .order_by(GigShiftPlan.shift_date.asc(), GigShiftPlan.start_time.asc())
+        .all()
+    )
+    shifts_by_date: Dict[datetime.date, List[GigShiftPlan]] = {}
+    for sp in shifts_14d:
+        shifts_by_date.setdefault(sp.shift_date, []).append(sp)
+
+    semester_start = datetime.date(2026, 11, 30)
+    school_label = (
+        ", ".join(sorted({(sc.school_name or "Trường học").strip() for sc in schedules if sc.course_name}))
+        if schedules
+        else ""
+    )
+    cal_lines: List[str] = []
+    for offset in range(14):
+        d = today + datetime.timedelta(days=offset)
+        dow_lbl = DAY_NAMES_VN.get(d.weekday() + 2, f"Thứ {d.weekday() + 2}")
+        tag_rel = " (HÔM NAY)" if offset == 0 else (" (NGÀY MAI)" if offset == 1 else "")
+        day_parts: List[str] = []
+
+        # Lớp học đúng ngày d (lọc chuẩn start_date/end_date & bỏ qua buổi cancelled/nghỉ lễ)
+        for sc in schedules:
+            if not is_class_scheduled_on_date(sc, d):
+                continue
+            if getattr(sc, "start_date", None) is None and d < semester_start:
+                continue
+            att = att_14d_map.get((sc.id, d))
+            if att and att.status == "cancelled":
+                day_parts.append(f"🚫 NGHỈ LỄ/HỦY: {sc.course_name}")
+                continue
+            st_ic = "✅" if (att and att.status == "attended") else "🎓"
+            eff_t = (att.override_time if (att and att.override_time) else f"{sc.start_time}-{sc.end_time}")
+            eff_r = (att.override_room if (att and att.override_room) else (sc.room or "Chưa rõ"))
+            day_parts.append(f"{st_ic} Học {eff_t}: {sc.course_name} (Phòng {eff_r})")
+
+        # Ca chạy đúng ngày d
+        for sp in shifts_by_date.get(d, []):
+            day_parts.append(f"🛵 Ca chạy {sp.start_time}-{sp.end_time}: {sp.title} (chỉ tiêu {int(sp.target_amount or 0):,}đ)")
+
+        # Công việc lên lịch đúng ngày d (kèm giờ hẹn HH:MM nếu có)
+        for tk in tasks_by_date.get(d, [])[:8]:
+            t_st = "✅" if tk.is_completed else "⏳"
+            tm_str = f" ⏰ {tk.scheduled_time}" if getattr(tk, "scheduled_time", None) else ""
+            day_parts.append(f"{t_st} [Ô {tk.quadrant}{tm_str}] {tk.title}")
+
+        if day_parts:
+            cal_lines.append(f"- {dow_lbl} {d.strftime('%d/%m/%Y')} [{d.isoformat()}]{tag_rel}: " + " ; ".join(day_parts))
+        else:
+            cal_lines.append(f"- {dow_lbl} {d.strftime('%d/%m/%Y')} [{d.isoformat()}]{tag_rel}: TRỐNG LỊCH hoàn toàn.")
+
+    cal_header = (
+        f"\n[BẢN ĐỒ LỊCH CHÍNH XÁC TỪNG NGÀY — 14 NGÀY TỚI ({school_label or 'Cá nhân'})]:\n"
+        + "\n".join(cal_lines)
+    )
+    sections.append(cal_header)
+
+    if not schedules:
         sections.append(
             "\n[THỜI KHÓA BIỂU TRƯỜNG HỌC]:\n"
             "- Tài khoản này CHƯA CÓ lịch học trường nào. (CẤM tự bịa môn học hoặc gọi người dùng là sinh viên Phenikaa trừ khi họ tự nói)."
         )
 
-    # 2. Công việc Ma trận 4 Ô hôm nay, Việc tồn đọng gần đây & Mục tiêu lớn riêng
-    today_tasks = (
-        db.query(DailyMatrixTask)
-        .filter(DailyMatrixTask.user_id == uid, DailyMatrixTask.date == today)
-        .order_by(DailyMatrixTask.quadrant.asc(), DailyMatrixTask.id.asc())
-        .all()
-    )
+    # Việc tồn đọng Ô 1 từ những ngày trước
     active_q1 = get_active_deduped_q1_tasks(db, uid, min_date=today - datetime.timedelta(days=3))
-    today_ids = {t.id for t in today_tasks}
+    today_ids = {t.id for t in tasks_by_date.get(today, [])}
     carryover_q1 = [t for t in active_q1 if t.id not in today_ids]
-
-    if today_tasks or carryover_q1:
-        t_lines = [
-            f"- [Hôm nay - Ô {t.quadrant}] {'✅ Đã xong' if t.is_completed else '⏳ Chưa xong'}: {t.title}"
-            for t in today_tasks[:12]
+    if carryover_q1:
+        c_lines = [
+            f"- [Tồn từ {ct.date.strftime('%d/%m')} - Ô 1] ⏳ Chưa xong: {ct.title}"
+            for ct in carryover_q1[:6]
         ]
-        for ct in carryover_q1[:6]:
-            t_lines.append(f"- [Tồn từ {ct.date.strftime('%d/%m')} - Ô 1] ⏳ Chưa xong: {ct.title}")
-        sections.append("\n[CÔNG VIỆC CÁ NHÂN HIỆN TẠI]:\n" + "\n".join(t_lines))
-    else:
-        sections.append("\n[CÔNG VIỆC CÁ NHÂN HIỆN TẠI]:\n- Hiện không có công việc nào đang chờ trong Ma trận hôm nay.")
+        sections.append("\n[VIỆC Ô 1 TỒN ĐỌNG TỪ NGÀY TRƯỚC]:\n" + "\n".join(c_lines))
 
     goals = (
         db.query(StudyGoal)
@@ -900,6 +961,7 @@ def call_gemini_telegram_agent(
         f"   3) Nếu giải pháp có kèm lên lịch mới (`ADD_TASK`), chia nhỏ thành 2-3 việc (`ADD_TASK` nhiều mục) hoặc dời việc đang quá tải sang ngày khác (`RESCHEDULE_TASK`), hãy đặt `mode: 'SUGGEST'` để {friendly_name} chỉ cần bấm 1 nút chốt lịch ngay bên dưới!\n\n"
         f"=== 2. CÁ NHÂN HÓA 100%, CẢNH BÁO CHI TIÊU & CẤM BỊA DỮ LIỆU ===\n"
         f"- Mọi lời khuyên về lịch trình, mục tiêu, học tập, tài chính PHẢI bám sát đúng dữ liệu thật của riêng tài khoản {friendly_name} ở phần HỒ SƠ THỰC TẾ bên dưới.\n"
+        f"- QUY TẮC SUY XÉT CHÍNH XÁC THEO NGÀY (`YYYY-MM-DD`): Khi {friendly_name} hỏi về bất kỳ ngày/thứ nào (VD: 'thứ 5 tuần sau', 'ngày 31/12', '01/01 có học không'), BẮT BUỘC tra đúng dòng ngày `YYYY-MM-DD` tương ứng trong `[BẢN ĐỒ LỊCH CHÍNH XÁC TỪNG NGÀY — 14 NGÀY TỚI]`, tuyệt đối KHÔNG suy đoán theo ngày gần nhất! Ngày nào ghi `🚫 NGHỈ LỄ/HỦY` hoặc `TRỐNG LỊCH` thì báo rõ là nghỉ/trống.\n"
         f"- TUYỆT ĐỐI CẤM TỰ BỊA môn học, tên trường, phòng học, khung giờ, số dư tiền hay công việc không có trong hồ sơ! Nếu tài khoản chưa có lịch trường hoặc không có ca chạy, tuyệt đối không gán ghép chuyện đi học Phenikaa hay đi chạy xe cho họ.\n"
         f"- Nếu trong hồ sơ có `⚠️ CHÚ Ý TÀI CHÍNH` (hôm nay tiêu vượt 200,000đ hoặc ví dưới 200,000đ) và {friendly_name} vừa ghi chi tiêu mới: hãy khéo léo nhắc nhẹ nhàng và gợi ý đúng 1 buổi **TRỐNG LỊCH** thực tế trong hồ sơ nếu {friendly_name} muốn lên ca chạy bù!\n"
         f"- Nếu {friendly_name} tiết lộ một thông tin/thói quen cá nhân mới đáng nhớ lâu dài (VD: 'tui chỉ học vào được tầm khuya', 'tui đang làm thêm ở quán cafe', 'tui là sinh viên NEU'), hãy ghi tóm tắt 1 câu ngắn vào `personal_memory_to_save`.\n\n"
@@ -917,7 +979,7 @@ def call_gemini_telegram_agent(
         f"- CẤM GHI TRÙNG LỊCH SỬ CŨ: CHỈ sinh `actions` cho khoản tiền / công việc MỚI người dùng vừa báo ở tin nhắn cuối cùng (hoặc khi họ xác nhận gợi ý chưa ghi ngay trước đó). TUYỆT ĐỐI CẤM tạo lại `LOG_EXPENSE` / `LOG_INCOME` cho các khoản cũ ở những tin nhắn trước đã có nhãn `[HỆ THỐNG ĐÃ GHI SỔ XONG Ở LƯỢT NÀY]`!\n"
         f"  5) Báo thu nhập khác (lương, thưởng, phụ cấp... không phải ca chạy ship): dùng `LOG_INCOME`.\n"
         f"  6) Trích từ Số Tiền Hiện Có bỏ vào Hũ tiết kiệm hoặc Mục tiêu con (VD: 'trích 200k góp vào quỹ mua giày cho bố'): dùng `ALLOCATE_TO_GOAL`.\n"
-        f"  7) Thêm việc (`ADD_TASK`), dời việc sang ngày khác (`RESCHEDULE_TASK`), báo xong việc (`COMPLETE_TASK`), xóa việc thừa (`DELETE_TASK`).\n"
+        f"  7) Thêm việc (`ADD_TASK`), dời việc sang ngày khác (`RESCHEDULE_TASK`), báo xong việc (`COMPLETE_TASK`), xóa việc thừa (`DELETE_TASK`). **ĐẶC BIỆT KHI CÓ GIỜ CỤ THỂ** (VD: 'mai 7h30 nhắc tui nộp bài', 'tối nay 20h15 học Python'): BẮT BUỘC điền `start_time` chuẩn 24h (`'07:30'`, `'20:15'`) và `date` (`YYYY-MM-DD`) vào `ADD_TASK` để hệ thống đặt báo thức iPhone & nhắc đúng giờ!\n"
         f"  8) Báo giờ ĐÃ học xong (bao gồm cả Mục tiêu lớn LẪN **môn học tự do ngoài mục tiêu lớn**, VD: 'nay học Thương mại điện tử 2 tiếng', 'nay học tiếng anh 1.5h'): dùng `LOG_STUDY_SESSION` (`title: 'Thương mại điện tử'`, `hours: 2.0`). Hệ thống sẽ tự nhận biết nếu môn đó không nằm trong Mục tiêu lớn thì lưu làm **⚡ Học tự do** (vẫn cộng tổng giờ, Streak & Ngọc Pha Lê mà không cộng nhầm vào Mục tiêu lớn!).\n"
         f"  9) Muốn **BẮT ĐẦU BẤM GIỜ POMODORO NGAY BÂY GIỜ** trên Telegram (VD: 'bắt đầu học Thương mại điện tử 45 phút nhé', 'bấm giờ học tiếng anh 25p', 'set pomo 30 phút ôn bài'): dùng `START_POMODORO` (`mode: 'EXECUTE'`, `title: 'Thương mại điện tử'`, `minutes: 45`). Khi hết giờ hệ thống sẽ tự gửi tin nhắn báo nghỉ giải lao và lưu giờ + Ngọc Pha Lê lên Web!\n"
         f"  10) Điểm danh đã đi học hoặc báo nghỉ môn trên trường (VD: 'sáng nay đi học Quản trị dự án rồi'): dùng `MARK_CLASS_ATTENDANCE`.\n"
@@ -1705,9 +1767,17 @@ def execute_single_ai_action(
         quad = int(action.get("quadrant") or 1)
         if quad < 1 or quad > 4:
             quad = 1
+        raw_st = str(action.get("start_time") or "").strip()
+        norm_st = None
+        if raw_st:
+            tm_m = re.search(r"(\d{1,2})\s*[:hH]\s*(\d{0,2})", raw_st)
+            if tm_m:
+                hh = max(0, min(23, int(tm_m.group(1))))
+                mm = max(0, min(59, int(tm_m.group(2) or 0)))
+                norm_st = f"{hh:02d}:{mm:02d}"
         time_hint = ""
-        if action.get("start_time"):
-            time_hint = f"Khung giờ dự kiến: {action.get('start_time')}" + (
+        if norm_st:
+            time_hint = f"Khung giờ hẹn: {norm_st}" + (
                 f" - {action.get('end_time')}" if action.get("end_time") else ""
             )
         new_task = DailyMatrixTask(
@@ -1715,6 +1785,7 @@ def execute_single_ai_action(
             title=title[:250],
             description=time_hint or None,
             date=t_date,
+            scheduled_time=norm_st,
             quadrant=quad,
             is_completed=False,
             order_index=0,
@@ -1723,11 +1794,14 @@ def execute_single_ai_action(
         db.commit()
         db.refresh(new_task)
         invalidate_user_cache(user)
+        tm_badge = f" lúc {norm_st}" if norm_st else ""
         return {
             "status": "EXECUTED",
             "type": "ADD_TASK",
             "record_id": new_task.id,
-            "summary": f"Đã lên lịch việc Ô {quad} ({t_date.strftime('%d/%m')}): {new_task.title}",
+            "scheduled_time": norm_st,
+            "date": t_date.isoformat(),
+            "summary": f"Đã lên lịch việc Ô {quad} ({t_date.strftime('%d/%m')}{tm_badge}): {new_task.title}",
         }
 
     if act_type == "RESCHEDULE_TASK":
@@ -3114,7 +3188,23 @@ def handle_natural_telegram_conversation(
         kb_exec: List[List[Dict[str, Any]]] = [
             [{"text": "↩️ Hoàn tác thao tác vừa rồi", "callback_data": f"ai_undo_{assistant_row.id}"}]
         ]
-        if follow_ups:
+        timed_task_exec = next(
+            (it for it in executed_records if it.get("type") == "ADD_TASK" and it.get("scheduled_time")),
+            None,
+        )
+        if timed_task_exec:
+            api_base = (
+                os.getenv("BACKEND_PUBLIC_URL")
+                or os.getenv("RENDER_EXTERNAL_URL")
+                or "https://pomodoro-lifequest.onrender.com"
+            ).rstrip("/")
+            kb_exec.append([
+                {
+                    "text": f"⏰ Đặt báo thức {timed_task_exec['scheduled_time']} trên iPhone",
+                    "url": f"{api_base}/api/notifications/ios-shortcut-trigger?name=SyncLifeQuestAlarm",
+                }
+            ])
+        elif follow_ups:
             kb_exec.append([{"text": f"💬 {follow_ups[0][:34]}", "callback_data": f"ai_ask_{assistant_row.id}_0"}])
         reply_markup = {"inline_keyboard": kb_exec}
     elif suggested_actions:

@@ -441,6 +441,9 @@ class DailyMatrixTask(Base):
     title = Column(String, nullable=False)
     description = Column(Text, nullable=True)
     date = Column(Date, nullable=False, default=date.today, index=True)
+    scheduled_time = Column(String, nullable=True)  # Giờ hẹn cụ thể dạng "HH:MM" (VD: "07:30", "20:15")
+    alarm_synced_at = Column(DateTime, nullable=True)  # Đã đồng bộ sang Báo thức iPhone (Apple Shortcuts)
+    reminded_at = Column(DateTime, nullable=True)  # Đã nhắc đúng giờ qua Telegram
     quadrant = Column(Integer, nullable=False, default=2)  # 1: Q1 (Làm ngay), 2: Q2 (Lên lịch), 3: Q3 (Ủy quyền/nhanh), 4: Q4 (Hạn chế/bỏ)
     goal_id = Column(Integer, ForeignKey("study_goals.id"), nullable=True)
     is_completed = Column(Boolean, default=False)
@@ -484,6 +487,7 @@ class NotificationSetting(Base):
     ai_persona_memory = Column(Text, nullable=True)  # Ghi nhớ cá nhân hóa riêng của từng user từ các cuộc tâm sự
     extra_gemini_keys = Column(Text, nullable=True)  # Các Gemini API Key phụ xoay vòng hạn mức (lưu trên DB Cloud)
     telegram_channel_routes = Column(Text, nullable=True)  # JSON định tuyến Telegram Topics/Nhóm: {"lich": {"chat_id": ..., "thread_id": ...}, ...}
+    ios_shortcut_token = Column(String, nullable=True)  # Mã bảo mật riêng cho Apple Shortcuts kéo báo thức iPhone
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

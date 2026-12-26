@@ -1010,6 +1010,40 @@ def _check_and_send_scheduled_reminders_locked(db: Session, force: bool = False)
                         db.rollback()
                         details.append(f"Lỗi gửi nhắc ôn tập SRS (Chat ID {chat_id[:4]}***): {str(e)}")
 
+        # 9. Timed Task Exact-Time Reminder (Nhắc đúng giờ các việc đã lên lịch có scheduled_time HH:MM)
+        if setting.user_id:
+            try:
+                timed_tasks = (
+                    db.query(DailyMatrixTask)
+                    .filter(
+                        DailyMatrixTask.user_id == setting.user_id,
+                        DailyMatrixTask.date == today_vn,
+                        DailyMatrixTask.is_completed == False,
+                        DailyMatrixTask.scheduled_time.isnot(None),
+                        DailyMatrixTask.reminded_at.is_(None),
+                    )
+                    .all()
+                )
+                for tk in timed_tasks:
+                    t_hr, t_min = _parse_hhmm(tk.scheduled_time, "00:00")
+                    due_dt = now_vn.replace(hour=t_hr, minute=t_min, second=0, microsecond=0)
+                    mins_left = (due_dt - now_vn).total_seconds() / 60.0
+                    if -2.0 <= mins_left <= 5.0:
+                        rem_msg = (
+                            f"⏰ <b>[Đến Giờ Hẹn — {tk.scheduled_time}!]</b>\n\n"
+                            f"📌 <b>Công việc:</b> {tk.title}\n"
+                            f"🎯 <b>Mức ưu tiên:</b> Ô {tk.quadrant}\n\n"
+                            f"💡 <i>Bắt tay vào làm ngay nhé {display_name}!</i>"
+                        )
+                        send_telegram_msg(bot_token, alert_chat_id, rem_msg, message_thread_id=alert_thread_id)
+                        tk.reminded_at = datetime.datetime.utcnow()
+                        db.commit()
+                        sent_any = True
+                        details.append(f"Đã nhắc việc hẹn giờ {tk.scheduled_time} ({tk.title[:30]})")
+            except Exception as e:
+                db.rollback()
+                details.append(f"Lỗi nhắc việc hẹn giờ (Chat ID {chat_id[:4]}***): {str(e)}")
+
     return {
         "status": "success",
         "current_time_vn": current_time_str,
@@ -1456,3 +1490,181 @@ def send_school_schedule_reminder_now(
         "count": class_count,
         "preview": msg[:150] + "...",
     }
+
+
+def ensure_ios_shortcut_token(db: Session, setting: NotificationSetting) -> str:
+    """Đảm bảo mỗi user có mã bảo mật riêng cho Apple Shortcuts đồng bộ Báo thức iPhone."""
+    import secrets
+
+    tok = (getattr(setting, "ios_shortcut_token", None) or "").strip()
+    if not tok:
+        tok = secrets.token_urlsafe(18)
+        setting.ios_shortcut_token = tok
+        db.commit()
+        db.refresh(setting)
+    return tok
+
+
+@router.get("/ios-alarms")
+def get_ios_alarms_for_shortcut(
+    token: str = Query(..., description="Mã bảo mật cá nhân lấy từ lệnh /baothuc"),
+    auto_ack: bool = Query(True, description="Tự đánh dấu đã đồng bộ để iPhone không tạo trùng báo thức"),
+    include_school: bool = Query(True, description="Gộp báo thức trước giờ học Phenikaa 60 phút"),
+    days: int = Query(2, ge=1, le=7),
+    db: Session = Depends(get_db),
+):
+    """
+    Endpoint JSON gọn nhẹ cho Apple Shortcuts trên iPhone:
+    Kéo danh sách các khung giờ cần đặt Báo thức thật trong ứng dụng Đồng hồ iPhone.
+    """
+    clean_tok = (token or "").strip()
+    if len(clean_tok) < 8:
+        raise HTTPException(status_code=401, detail="Thiếu hoặc sai mã token đồng bộ iPhone!")
+
+    setting = (
+        db.query(NotificationSetting)
+        .filter(NotificationSetting.ios_shortcut_token == clean_tok)
+        .first()
+    )
+    if not setting or not setting.user_id:
+        raise HTTPException(status_code=401, detail="Mã token đồng bộ iPhone không hợp lệ!")
+
+    uid = setting.user_id
+    now_vn = _vn_now()
+    today_vn = now_vn.date()
+    end_d = today_vn + datetime.timedelta(days=days - 1)
+
+    alarms: List[dict] = []
+    seen_keys = set()
+
+    # 1. Các việc đã lên lịch có giờ cụ thể chưa đồng bộ
+    timed_tasks = (
+        db.query(DailyMatrixTask)
+        .filter(
+            DailyMatrixTask.user_id == uid,
+            DailyMatrixTask.date >= today_vn,
+            DailyMatrixTask.date <= end_d,
+            DailyMatrixTask.is_completed == False,
+            DailyMatrixTask.scheduled_time.isnot(None),
+            DailyMatrixTask.alarm_synced_at.is_(None),
+        )
+        .order_by(DailyMatrixTask.date.asc(), DailyMatrixTask.scheduled_time.asc())
+        .all()
+    )
+    for tk in timed_tasks:
+        hh, mm = _parse_hhmm(tk.scheduled_time, "08:00")
+        t_str = f"{hh:02d}:{mm:02d}"
+        k = (tk.date.isoformat(), t_str, tk.title[:40])
+        if k not in seen_keys:
+            seen_keys.add(k)
+            alarms.append({
+                "hour": hh,
+                "minute": mm,
+                "time": t_str,
+                "date": tk.date.isoformat(),
+                "label": f"{tk.title[:60]} ({tk.date.strftime('%d/%m')})",
+                "source": "task",
+            })
+        if auto_ack:
+            tk.alarm_synced_at = datetime.datetime.utcnow()
+
+    # 2. Ca chạy mục tiêu hôm nay & ngày mai (báo trước 30 phút)
+    try:
+        from app.models import GigShiftPlan
+
+        shifts = (
+            db.query(GigShiftPlan)
+            .filter(
+                GigShiftPlan.user_id == uid,
+                GigShiftPlan.shift_date >= today_vn,
+                GigShiftPlan.shift_date <= end_d,
+                GigShiftPlan.status == "planned",
+            )
+            .all()
+        )
+        for sp in shifts:
+            hh, mm = _parse_hhmm(sp.start_time, "10:00")
+            dt_s = datetime.datetime.combine(sp.shift_date, datetime.time(hh, mm)) - datetime.timedelta(minutes=30)
+            if dt_s >= now_vn.replace(tzinfo=None):
+                t_str = dt_s.strftime("%H:%M")
+                k = (sp.shift_date.isoformat(), t_str, f"gig:{sp.id}")
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    alarms.append({
+                        "hour": dt_s.hour,
+                        "minute": dt_s.minute,
+                        "time": t_str,
+                        "date": sp.shift_date.isoformat(),
+                        "label": f"🛵 Chuẩn bị ca chạy {sp.start_time}: {sp.title[:40]}",
+                        "source": "gig_shift",
+                    })
+    except Exception:
+        pass
+
+    # 3. Báo thức trước giờ học Phenikaa 60 phút (tùy chọn)
+    if include_school:
+        lead_mins = int(getattr(setting, "pre_class_reminder_minutes", None) or 60)
+        for offset in range(days):
+            d = today_vn + datetime.timedelta(days=offset)
+            day_classes = _get_today_school_classes(db, uid, d)
+            for sc, att, eff_time, eff_room in day_classes:
+                if att and att.status in ("attended", "absent", "cancelled"):
+                    continue
+                raw_st = (eff_time or sc.start_time or "07:00").split("-")[0].strip()
+                hh, mm = _parse_hhmm(raw_st, "07:00")
+                dt_alarm = datetime.datetime.combine(d, datetime.time(hh, mm)) - datetime.timedelta(minutes=lead_mins)
+                if dt_alarm >= now_vn.replace(tzinfo=None):
+                    t_str = dt_alarm.strftime("%H:%M")
+                    k = (d.isoformat(), t_str, f"school:{sc.id}")
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        alarms.append({
+                            "hour": dt_alarm.hour,
+                            "minute": dt_alarm.minute,
+                            "time": t_str,
+                            "date": d.isoformat(),
+                            "label": f"🎒 Đi học {sc.course_name[:35]} ({raw_st}, {eff_room[:18]})",
+                            "source": "school",
+                        })
+
+    if auto_ack and timed_tasks:
+        db.commit()
+
+    alarms.sort(key=lambda a: (a["date"], a["time"]))
+    return {
+        "ok": True,
+        "count": len(alarms),
+        "alarms": alarms,
+    }
+
+
+@router.get("/ios-shortcut-trigger")
+def trigger_ios_shortcut_redirect(
+    name: str = Query("SyncLifeQuestAlarm"),
+):
+    """Mở thẳng ứng dụng Apple Shortcuts trên iPhone từ nút bấm Telegram để đặt báo thức ngay 1 chạm."""
+    from fastapi.responses import HTMLResponse
+    import html as _html
+    import urllib.parse
+
+    safe_name = urllib.parse.quote((name or "SyncLifeQuestAlarm").strip()[:80])
+    shortcut_url = f"shortcuts://run-shortcut?name={safe_name}"
+    display_name = _html.escape((name or "SyncLifeQuestAlarm").strip()[:80])
+    html_body = f"""<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Đặt Báo Thức iPhone - LifeQuest</title>
+  <meta http-equiv="refresh" content="0;url={shortcut_url}" />
+</head>
+<body style="font-family:-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center;">
+  <div style="max-width:360px;">
+    <h2 style="margin-bottom:8px;">⏰ Đang mở Apple Shortcuts...</h2>
+    <p style="color:#94a3b8;font-size:14px;">Nếu iPhone chưa tự chuyển, bấm nút bên dưới để chạy Phím tắt <b>{display_name}</b>:</p>
+    <a href="{shortcut_url}" style="display:inline-block;margin-top:16px;padding:12px 24px;border-radius:12px;background:#10b981;color:#022c22;font-weight:700;text-decoration:none;">⏰ Mở Phím Tắt Đặt Báo Thức</a>
+  </div>
+  <script>window.location.href = "{shortcut_url}";</script>
+</body>
+</html>"""
+    return HTMLResponse(content=html_body)

@@ -68,6 +68,7 @@ BOT_SLASH_COMMANDS: List[Dict[str, str]] = [
     {"command": "apikey", "description": "🔑 Xem & thêm API Key Gemini xoay vòng không giới hạn"},
     {"command": "clear", "description": "🧹 Xóa lịch sử trò chuyện cũ để đổi chủ đề AI"},
     {"command": "ontap", "description": "🧠 Ôn tập lặp lại ngắt quãng (SM-2) & gợi nhắc học mới"},
+    {"command": "baothuc", "description": "⏰ Kết nối Báo thức thật trên iPhone (Apple Shortcuts)"},
     {"command": "gankenh", "description": "🗂️ Tách phòng thông báo Lịch / Chi tiêu / Tâm sự / Ôn tập"},
     {"command": "help", "description": "📋 Mở bảng nút bấm & hướng dẫn nhanh"},
 ]
@@ -1560,6 +1561,53 @@ def process_telegram_update_payload(
                 "   • <code>/gankenh xoa all</code> → Gỡ hết để về lại 1 khung chat như cũ"
             )
             send_telegram_interactive_msg(token, chat_id, "\n".join(status_lines))
+            return {"ok": True}
+
+        if text_lower in ["/baothuc", "báo thức", "bao thuc", "⏰ báo thức"]:
+            from app.routers.notifications import ensure_ios_shortcut_token
+
+            ios_tok = ensure_ios_shortcut_token(db, setting)
+            api_base = (
+                os.getenv("BACKEND_PUBLIC_URL")
+                or os.getenv("RENDER_EXTERNAL_URL")
+                or "https://pomodoro-lifequest.onrender.com"
+            ).rstrip("/")
+            alarms_url = f"{api_base}/api/notifications/ios-alarms?token={ios_tok}&auto_ack=true&include_school=true"
+            trigger_url = f"{api_base}/api/notifications/ios-shortcut-trigger?name=SyncLifeQuestAlarm"
+
+            pending_cnt = (
+                db.query(DailyMatrixTask)
+                .filter(
+                    DailyMatrixTask.user_id == user_id,
+                    DailyMatrixTask.date >= vn_today(),
+                    DailyMatrixTask.is_completed == False,
+                    DailyMatrixTask.scheduled_time.isnot(None),
+                    DailyMatrixTask.alarm_synced_at.is_(None),
+                )
+                .count()
+                if user_id
+                else 0
+            )
+            msg_bt = (
+                f"⏰ <b>KẾT NỐI BÁO THỨC THẬT TRÊN IPHONE (APPLE SHORTCUTS)</b>\n\n"
+                f"• Hiện có <code>{pending_cnt}</code> việc hẹn giờ mới đang chờ đồng bộ sang Đồng hồ iPhone.\n"
+                f"• 🔗 <b>Link API riêng của {friendly_name}</b> <i>(chạm để copy)</i>:\n"
+                f"<code>{alarms_url}</code>\n\n"
+                f"📱 <b>Cài 1 lần duy nhất trên iPhone (4 bước, ~1 phút):</b>\n"
+                f"1) Mở app <b>Phím tắt (Shortcuts)</b> → bấm <b>+</b> → đặt tên đúng là <code>SyncLifeQuestAlarm</code>.\n"
+                f"2) Thêm tác vụ <b>Get Contents of URL</b> → dán Link API ở trên vào.\n"
+                f"3) Thêm <b>Get Dictionary Value</b> (Key: <code>alarms</code>) → thêm <b>Repeat with Each</b>.\n"
+                f"4) Trong vòng lặp thêm <b>Create Alarm</b> (Giờ: <code>Repeat Item → time</code>, Nhãn: <code>Repeat Item → label</code>).\n\n"
+                f"🤖 <b>Để iPhone TỰ ĐỘNG đặt báo thức mỗi ngày không cần chạm:</b>\n"
+                f"Vào tab <b>Tự động hóa (Automation)</b> → tạo 2 lịch <b>06:00</b> &amp; <b>22:30</b> hằng ngày → chọn <b>Run Immediately (Chạy ngay)</b> → chạy <code>SyncLifeQuestAlarm</code>!\n\n"
+                f"💡 <i>Từ giờ cứ nhắn 'Mai 7h30 nhắc tui nộp bài', dưới tin nhắn sẽ có nút bấm đặt báo thức iPhone ngay 1 chạm!</i>"
+            )
+            kb_bt = {
+                "inline_keyboard": [
+                    [{"text": "⏰ Chạy đồng bộ Báo thức iPhone ngay", "url": trigger_url}]
+                ]
+            }
+            send_telegram_interactive_msg(token, chat_id, msg_bt, reply_markup=kb_bt)
             return {"ok": True}
 
         if text_lower == "/ontap" or text_lower.startswith("/ontap ") or text_lower in ["ôn tập", "on tap", "🧠 ôn tập"]:
